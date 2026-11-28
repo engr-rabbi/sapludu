@@ -37,13 +37,66 @@ export interface RoomPlayer {
   ready: boolean;
   connected: boolean;
   isHost: boolean;
+  /** team matches: 0-based team index, null = not on a team yet */
+  team: number | null;
 }
 
 export interface RoomState {
   code: string;
   maxPlayers: number;
   status: "lobby" | "active" | "completed";
+  mode: "individual" | "team";
+  teamCount: number;
+  teamWin: "first" | "all";
+  visibility: "private" | "public";
+  /** players one team can hold */
+  teamCap: number;
+  /** why the match cannot start yet (computed by the server), or null */
+  startIssue: { code: string; message: string } | null;
   players: RoomPlayer[];
+}
+
+export interface LobbyRoom {
+  code: string;
+  hostName: string;
+  hostPicture: string;
+  players: number;
+  maxPlayers: number;
+  mode: "individual" | "team";
+  teamCount: number;
+  teamWin: "first" | "all";
+  full: boolean;
+}
+
+export interface LobbyPlayer {
+  id: string;
+  name: string;
+  picture: string;
+  state: "idle" | "lobby" | "playing" | "searching";
+}
+
+export interface LobbyOverview {
+  rooms: LobbyRoom[];
+  online: LobbyPlayer[];
+  onlineCount: number;
+}
+
+export interface RoomSettings {
+  maxPlayers?: number;
+  mode?: "individual" | "team";
+  teamCount?: number;
+  teamWin?: "first" | "all";
+  visibility?: "private" | "public";
+}
+
+export interface TeamStandingInfo {
+  team: number;
+  members: number[];
+  score: number;
+  progress: number;
+  finished: number;
+  rank: number;
+  won: boolean;
 }
 
 export interface CompletedResult {
@@ -52,13 +105,17 @@ export interface CompletedResult {
   userId: string | null;
   placement: number;
   position: number;
+  team?: number | null;
+  finished?: boolean;
   ratingBefore: number | null;
   ratingAfter: number | null;
 }
 
 export interface IncomingInvite {
-  inviteId: string;
+  /** null = live invitation from a non-friend (not stored) */
+  inviteId: string | null;
   roomCode: string;
+  team?: number | null;
   from: { id: string; displayName: string; picture?: string };
 }
 
@@ -74,7 +131,7 @@ interface OnlineStore {
   state: GameState | null;
   mySessionId: string | null;
   diceDisplay: number | null;
-  banner: { kind: MoveKind | "six" | null };
+  banner: { kind: MoveKind | "six" | "tripleSix" | null };
   error: OnlineError | null;
   /** fatal authentication problem (not signed in / expired / replaced by another tab) */
   authProblem: string | null;
@@ -82,6 +139,12 @@ interface OnlineStore {
   achievements: string[];
   serverNotice: string | null;
   results: CompletedResult[] | null;
+  /** team matches */
+  winnerTeam: number | null;
+  teamStandings: TeamStandingInfo[];
+  lobby: LobbyOverview | null;
+  /** the Online screen wants live lobby updates (re-sent after every (re)connect, once the session is verified) */
+  lobbyWanted: boolean;
   winnerIndex: number | null;
   ratingDelta: number | null;
   /** true while a movement/choreography animation is in progress (blocks rolling) */
@@ -95,8 +158,14 @@ interface OnlineStore {
 
   connect: () => void;
   disconnect: () => void;
-  createRoom: (maxPlayers: number) => void;
-  joinRoom: (code: string) => void;
+  createRoom: (config: RoomSettings) => void;
+  joinRoom: (code: string, team?: number | null) => void;
+  setRoomSettings: (patch: RoomSettings) => void;
+  setTeam: (team: number) => void;
+  assignTeam: (playerId: string, team: number | null) => void;
+  balanceTeams: () => void;
+  subscribeLobby: () => void;
+  unsubscribeLobby: () => void;
   quickMatch: () => void;
   cancelSearch: () => void;
   leaveRoom: () => void;
@@ -108,8 +177,8 @@ interface OnlineStore {
   resync: () => void;
   requestHello: () => void;
   roomStatusPhase: () => OnlinePhase;
-  invite: (playerId: string) => void;
-  dismissInvite: (inviteId: string) => void;
+  invite: (playerId: string, team?: number | null) => void;
+  dismissInvite: (inviteId: string | null, roomCode?: string) => void;
   clearError: () => void;
   resetMatch: () => void;
 }
@@ -159,6 +228,7 @@ export const useOnlineStore = create<OnlineStore>()((set, get) => {
 
     socket.on("hello:ok", (data: { sessionId: string; displayName: string }) => {
       set({ mySessionId: data.sessionId, authProblem: null });
+      if (get().lobbyWanted) socket.emit("lobby:subscribe");
       // attempt room rejoin after reconnect
       const s = get();
       if (s.room && s.room.status !== "lobby") {
@@ -189,7 +259,7 @@ export const useOnlineStore = create<OnlineStore>()((set, get) => {
     });
 
     socket.on("invite:received", (data: IncomingInvite) => {
-      set((s) => ({ invites: [data, ...s.invites.filter((i) => i.inviteId !== data.inviteId)].slice(0, 5) }));
+      set((s) => ({ invites: [data, ...s.invites.filter((i) => (data.inviteId !== null ? i.inviteId !== data.inviteId : i.roomCode !== data.roomCode))].slice(0, 5) }));
       sound.play("click");
     });
 
@@ -209,7 +279,7 @@ export const useOnlineStore = create<OnlineStore>()((set, get) => {
     });
 
     socket.on("room:closed", () => {
-      set({ room: null, state: null, phase: "menu", results: null, winnerIndex: null });
+      set({ room: null, state: null, phase: "menu", results: null, winnerIndex: null, winnerTeam: null, teamStandings: [] });
     });
 
     socket.on("matchmaking:searching", () => set({ phase: "searching" }));
@@ -236,9 +306,33 @@ export const useOnlineStore = create<OnlineStore>()((set, get) => {
       });
     });
 
-    socket.on("dice:result", (data: { playerIndex: number; dice: number }) => {
-      set({ diceDisplay: data.dice, phase: "rolling" });
+    socket.on("dice:result", (data: { playerIndex: number; dice: number; sixStreak?: number }) => {
+      set((s) => ({
+        diceDisplay: data.dice,
+        phase: "rolling",
+        state: s.state ? { ...s.state, sixStreak: data.sixStreak ?? 0 } : s.state,
+      }));
     });
+
+    // ── traditional-rule outcomes without a token movement: blocked entry, cancelled third six ──
+    socket.on("roll:blocked", (data: { playerIndex: number; playerName?: string; dice: number; moveNo?: number }) => {
+      void animateNoMove(data.playerIndex, "blocked", data.dice, data.playerName);
+    });
+    socket.on("roll:cancelled", (data: { playerIndex: number; playerName?: string; dice: number; moveNo?: number }) => {
+      void animateNoMove(data.playerIndex, "cancelled", data.dice, data.playerName);
+    });
+    socket.on("player:finished", (data: { playerIndex: number; rank: number }) => {
+      set((s) => {
+        if (!s.state) return {};
+        const players = s.state.players.map((p, i) => (i === data.playerIndex ? { ...p, finished: true, finishRank: data.rank } : p));
+        return { state: { ...s.state, players } };
+      });
+    });
+    socket.on("roll:duplicate", () => {
+      /* the server ignored a repeated roll request — nothing to do */
+    });
+
+    socket.on("lobby:overview", (data: LobbyOverview) => set({ lobby: data }));
 
     socket.on("player:moved", (data: { playerIndex: number; playerName?: string; dice?: number; from?: number; path: number[]; kind: MoveKind; version: number }) => {
       // drop stale/duplicate move events (reconnect replay, gateway retry)
@@ -253,7 +347,7 @@ export const useOnlineStore = create<OnlineStore>()((set, get) => {
           playerIndex: data.playerIndex,
           playerName: data.playerName ?? s.state.players[data.playerIndex]?.name ?? `P${data.playerIndex}`,
           dice: data.dice ?? 0,
-          fromPos: data.from ?? data.path[0] ?? 1,
+          fromPos: data.from ?? Math.max(0, (data.path[0] ?? 1) - 1),
           toPos: data.path[data.path.length - 1] ?? 1,
           kind: data.kind,
           at: s.state.turnCount + 1,
@@ -266,10 +360,10 @@ export const useOnlineStore = create<OnlineStore>()((set, get) => {
           },
         };
       });
-      void animateMove(data.playerIndex, data.from ?? data.path[0] - 1, data.path, data.kind, data.dice);
+      void animateMove(data.playerIndex, data.from ?? Math.max(0, data.path[0] - 1), data.path, data.kind, data.dice);
     });
 
-    socket.on("turn:changed", (data: { playerIndex: number; reason: string }) => {
+    socket.on("turn:changed", (data: { playerIndex: number; reason: string; sixStreak?: number }) => {
       // the turn highlight and roll permission switch only after the movement
       // choreography finishes — the visual sequence owns the board meanwhile
       if (get().animating) {
@@ -291,7 +385,7 @@ export const useOnlineStore = create<OnlineStore>()((set, get) => {
 
     socket.on(
       "game:completed",
-      (data: { state: GameState; results: CompletedResult[]; winnerIndex: number }) => {
+      (data: { state: GameState; results: CompletedResult[]; winnerIndex: number; winnerTeam?: number | null; teams?: TeamStandingInfo[] }) => {
         // The server announces the result instantly (it never waits for Google Sheets). Let the final
         // move finish animating before switching to the result screen.
         void (async () => {
@@ -303,6 +397,8 @@ export const useOnlineStore = create<OnlineStore>()((set, get) => {
           set({
             state: data.state,
             results: data.results,
+            winnerTeam: data.winnerTeam ?? null,
+            teamStandings: data.teams ?? [],
             winnerIndex: data.winnerIndex,
             phase: "finished",
             animating: false,
@@ -413,10 +509,18 @@ export const useOnlineStore = create<OnlineStore>()((set, get) => {
       const hops = kind === "overshoot" ? [] : isJump ? path.slice(0, -1) : path;
 
       // 2) square-by-square hops along the exact server path
-      await playMoveHops(playerIndex, fromSq, hops, mySeq, undefined, dice ?? hops.length);
+      if (kind !== "enter") await playMoveHops(playerIndex, fromSq, hops, mySeq, undefined, dice ?? hops.length);
       if (mySeq()) return;
 
-      if (kind === "ladder") {
+      if (kind === "enter") {
+        // the pawn appears on square 1 (no hop, no drop)
+        setPos(path[0] ?? 1);
+        sound.play("ladder");
+        set({ banner: { kind: "enter" } });
+        useBoardFxStore.getState().pulseSquare(1);
+        await sleep(animMs(ui.animation, 900));
+        set({ banner: { kind: null } });
+      } else if (kind === "ladder") {
         const foot = hops[hops.length - 1] ?? fromSq;
         const top = path[path.length - 1];
         sound.play("ladder");
@@ -478,6 +582,41 @@ export const useOnlineStore = create<OnlineStore>()((set, get) => {
     // so a rolling user can never act mid-animation.
   }
 
+  /** Blocked entry / cancelled third six: no token moves, but the player must SEE what happened before the turn passes. */
+  async function animateNoMove(playerIndex: number, kind: "blocked" | "cancelled", dice: number, name?: string) {
+    const token = ++animToken;
+    const ui = useUiStore.getState();
+    set({ seq: token, animating: true, phase: "rolling" });
+    const stale = () => get().seq !== token;
+    try {
+      set((s) => {
+        if (!s.state) return {};
+        const pos = s.state.players[playerIndex]?.position ?? 0;
+        const record = { playerIndex, playerName: name ?? s.state.players[playerIndex]?.name ?? `P${playerIndex}`, dice, fromPos: pos, toPos: pos, kind, at: s.state.turnCount + 1 };
+        return { state: { ...s.state, moves: [...s.state.moves.slice(-499), record], turnCount: s.state.turnCount + 1 } };
+      });
+      await waitForDiceLanding(stale);
+      if (stale()) return;
+      set({ phase: "moving", banner: { kind: kind === "blocked" ? "blocked" : "tripleSix" } });
+      sound.play(kind === "blocked" ? "overshoot" : "snake");
+      if (kind === "cancelled" && ui.vibration) vibrate([80, 40, 80]);
+      await sleep(animMs(ui.animation, kind === "blocked" ? 950 : 1200));
+      set({ banner: { kind: null } });
+    } finally {
+      const pendingPlayer = get().pendingTurnPlayer;
+      const pendingReason = get().pendingTurnReason;
+      const mine = get().seq === token;
+      set({ animating: false });
+      if (mine && pendingReason !== null) {
+        set({ pendingTurnReason: null, pendingTurnPlayer: null });
+        if (pendingPlayer !== null && pendingPlayer >= 0) {
+          set((s) => (s.state ? { state: { ...s.state, current: pendingPlayer, version: s.state.version + 1 } } : {}));
+        }
+        if (!stale()) applyTurnChange(pendingReason);
+      }
+    }
+  }
+
   return {
     socket: null,
     phase: "disconnected",
@@ -492,6 +631,10 @@ export const useOnlineStore = create<OnlineStore>()((set, get) => {
     achievements: [],
     serverNotice: null,
     results: null,
+    winnerTeam: null,
+    teamStandings: [],
+    lobby: null,
+    lobbyWanted: false,
     winnerIndex: null,
     ratingDelta: null,
     animating: false,
@@ -537,8 +680,9 @@ export const useOnlineStore = create<OnlineStore>()((set, get) => {
       socket.emit("hello", { sessionToken: token });
     },
 
-    invite: (playerId) => get().socket?.emit("invite:send", { playerId }),
-    dismissInvite: (inviteId) => set((s) => ({ invites: s.invites.filter((i) => i.inviteId !== inviteId) })),
+    invite: (playerId, team) => get().socket?.emit("invite:send", team === undefined || team === null ? { playerId } : { playerId, team }),
+    dismissInvite: (inviteId, roomCode) =>
+      set((s) => ({ invites: s.invites.filter((i) => (inviteId !== null ? i.inviteId !== inviteId : i.roomCode !== roomCode)) })),
 
     roomStatusPhase(): OnlinePhase {
       const { room } = get();
@@ -546,13 +690,26 @@ export const useOnlineStore = create<OnlineStore>()((set, get) => {
       return room.status === "lobby" ? "lobby" : get().phase;
     },
 
-    createRoom: (maxPlayers) => get().socket?.emit("room:create", { maxPlayers }),
-    joinRoom: (code) => get().socket?.emit("room:join", { code }),
+    createRoom: (config) => get().socket?.emit("room:create", config),
+    joinRoom: (code, team) => get().socket?.emit("room:join", team === undefined || team === null ? { code } : { code, team }),
+    setRoomSettings: (patch) => get().socket?.emit("room:config", patch),
+    setTeam: (team) => get().socket?.emit("room:team", { team }),
+    assignTeam: (playerId, team) => get().socket?.emit("room:assign", { playerId, team }),
+    balanceTeams: () => get().socket?.emit("room:balance"),
+    subscribeLobby: () => {
+      set({ lobbyWanted: true });
+      // only possible once the server has verified our session (hello:ok); otherwise hello:ok re-sends it
+      if (get().mySessionId) get().socket?.emit("lobby:subscribe");
+    },
+    unsubscribeLobby: () => {
+      set({ lobbyWanted: false });
+      get().socket?.emit("lobby:unsubscribe");
+    },
     quickMatch: () => get().socket?.emit("matchmaking:join"),
     cancelSearch: () => get().socket?.emit("matchmaking:cancel"),
     leaveRoom: () => {
       get().socket?.emit("room:leave");
-      set({ room: null, state: null, phase: "menu", results: null, winnerIndex: null });
+      set({ room: null, state: null, phase: "menu", results: null, winnerIndex: null, winnerTeam: null, teamStandings: [] });
     },
     setReady: (ready) => get().socket?.emit("room:ready", { ready }),
     setColor: (color) => get().socket?.emit("room:color", { color }),
@@ -560,12 +717,14 @@ export const useOnlineStore = create<OnlineStore>()((set, get) => {
     roll: () => {
       // never roll while the movement choreography is still in progress
       if (get().animating) return;
-      get().socket?.emit("dice:roll");
+      // every roll request carries a unique id: a double tap or network retry can never cause a second roll
+      const rollId = typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `r${Date.now()}${Math.random().toString(36).slice(2, 10)}`;
+      get().socket?.emit("dice:roll", { rollId });
     },
     forfeit: () => get().socket?.emit("game:forfeit"),
     resync: () => get().socket?.emit("game:resync"),
     clearError: () => set({ error: null }),
     resetMatch: () =>
-      set({ state: null, results: null, winnerIndex: null, diceDisplay: null, ratingDelta: null }),
+      set({ state: null, results: null, winnerIndex: null, winnerTeam: null, teamStandings: [], diceDisplay: null, ratingDelta: null }),
   };
 });

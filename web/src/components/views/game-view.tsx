@@ -15,7 +15,11 @@ import { Board, TOKEN_COLORS } from "@/components/board/board";
 import { Dice3D } from "@/components/game/dice-3d";
 import { PlayerPanel } from "@/components/game/player-panel";
 import { MoveLog } from "@/components/game/move-log";
-import { TurnBanner, ResultDialog, type BannerKind, type ResultPlayer } from "@/components/game/result-dialog";
+import { TokenYard, SixStreak } from "@/components/game/token-yard";
+import { TeamScoreboard } from "@/components/game/team-scoreboard";
+import { getTeamStandings } from "@sapludu/engine/engine";
+import { teamStyle } from "@/lib/teams";
+import { TurnBanner, ResultDialog, type BannerKind, type ResultPlayer, type TeamResult } from "@/components/game/result-dialog";
 import { Button } from "@/components/ui/button";
 import {
   AlertDialog,
@@ -55,6 +59,8 @@ export function GameView() {
   const onlineBanner = useOnlineStore((s) => s.banner);
   const onlineRoll = useOnlineStore((s) => s.roll);
   const onlineResults = useOnlineStore((s) => s.results);
+  const onlineWinnerTeam = useOnlineStore((s) => s.winnerTeam);
+  const onlineStandings = useOnlineStore((s) => s.teamStandings);
   const onlineRatingDelta = useOnlineStore((s) => s.ratingDelta);
   const onlineLeave = useOnlineStore((s) => s.leaveRoom);
   const onlineForfeit = useOnlineStore((s) => s.forfeit);
@@ -121,6 +127,8 @@ export function GameView() {
     isCurrent: state.current === i && state.status === "active",
     connected: isOnline ? p.connected : undefined,
     aiLevel: p.aiLevel,
+    team: state.mode === "team" ? (p.team ?? null) : null,
+    finished: p.finished === true,
   }));
 
   const resultPlayers: ResultPlayer[] = (() => {
@@ -133,6 +141,8 @@ export function GameView() {
         isAI: false,
         ratingBefore: r.ratingBefore,
         ratingAfter: r.ratingAfter,
+        team: r.team ?? null,
+        finished: r.finished,
       }));
     }
     return [...state.players]
@@ -148,11 +158,33 @@ export function GameView() {
   })();
 
   const winnerPlayer = state.winnerIndex !== null ? state.players[state.winnerIndex] : null;
-  const youWon = winnerPlayer
-    ? isOnline
-      ? winnerIndexIsMe()
-      : !winnerPlayer.isAI
-    : null;
+  const teamMatch = (state.mode ?? "individual") === "team";
+  const winnerTeam = teamMatch ? (isOnline ? (onlineWinnerTeam ?? state.winnerTeam ?? null) : (state.winnerTeam ?? null)) : null;
+  const teamResult: TeamResult | null =
+    teamMatch && winnerTeam !== null
+      ? {
+          winnerTeam,
+          teams: (onlineStandings.length ? onlineStandings : getTeamStandings(state))
+            .map((s) => ({
+              team: s.team,
+              score: s.score,
+              progress: s.progress,
+              finished: s.finished,
+              won: s.team === winnerTeam,
+              members: s.members.map((m) => ({ name: state.players[m]!.name, color: state.players[m]!.color, position: state.players[m]!.position, finished: state.players[m]!.finished === true })),
+            }))
+            .sort((a, b) => Number(b.won) - Number(a.won) || b.finished - a.finished || b.score - a.score),
+        }
+      : null;
+  const youWon = teamMatch
+    ? winnerTeam === null || myIndex < 0
+      ? null
+      : state.players[myIndex]?.team === winnerTeam
+    : winnerPlayer
+      ? isOnline
+        ? winnerIndexIsMe()
+        : !winnerPlayer.isAI
+      : null;
 
   function winnerIndexIsMe(): boolean {
     const me = (onlineRoom?.players ?? []).findIndex((p) => p.sessionId === mySessionId);
@@ -183,9 +215,18 @@ export function GameView() {
             }}
             aria-hidden
           />
-          <p className="text-sm font-bold text-gray-800 sm:text-base" aria-live="polite">
+          <p className="text-sm font-bold text-gray-800 sm:text-base" aria-live="polite" data-testid="turn-label">
             {turnLabel}
           </p>
+          {teamMatch && teamStyle(current.team) && (
+            <span
+              data-testid="active-team"
+              className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-black text-white"
+              style={{ background: teamStyle(current.team)!.color }}
+            >
+              {t("team.name")} {teamStyle(current.team)!.letter}
+            </span>
+          )}
         </div>
         <div className="flex items-center gap-2">
           {isOnline && (
@@ -220,6 +261,8 @@ export function GameView() {
         </div>
       </div>
 
+      <TeamScoreboard state={state} />
+
       {/* main layout — in landscape phones the controls move beside the board */}
       <div className="grid gap-4 lg:grid-cols-[1fr_300px] game-landscape-grid">
         <div className="relative min-w-0">
@@ -243,6 +286,11 @@ export function GameView() {
               }}
               label={t("game.roll")}
             />
+          </div>
+
+          <div className="mt-3 space-y-2">
+            <SixStreak state={state} />
+            <TokenYard state={state} />
           </div>
         </div>
 
@@ -272,6 +320,7 @@ export function GameView() {
       {/* result */}
       <ResultDialog
         open={showResult}
+        teamResult={teamResult}
         winnerName={winnerPlayer?.name ?? ""}
         winnerColor={(winnerPlayer?.color ?? "red") as TokenColor}
         results={resultPlayers}

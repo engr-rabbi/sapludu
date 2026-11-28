@@ -54,6 +54,25 @@ function ensureSchema_() {
       created = true;
     }
     var header = sheet.getRange(1, 1, 1, cols.length).getValues()[0];
+    // Additive migration: a sheet created by an older version has a header that is a strict PREFIX of the current
+    // schema (new columns are only ever appended). Add the missing header cells; existing rows read '' / 0 for them.
+    var firstMissing = -1, prefixOk = true;
+    for (var h = 0; h < cols.length; h++) {
+      if (header[h] === cols[h]) continue;
+      var restEmpty = true;
+      for (var r = h; r < cols.length; r++) if (header[r] !== '' && header[r] !== undefined) restEmpty = false;
+      if (restEmpty && !created) firstMissing = h; else prefixOk = false;
+      break;
+    }
+    var migrated = [];
+    if (!created && prefixOk && firstMissing >= 0) {
+      for (var m = firstMissing; m < cols.length; m++) {
+        sheet.getRange(1, m + 1, 1, 1).setValues([[cols[m]]]).setFontWeight('bold').setBackground('#e8f5e9');
+        if (!NUMERIC_COLS[cols[m]]) sheet.getRange(2, m + 1, Math.max(sheet.getMaxRows() - 1, 1), 1).setNumberFormat('@');
+        migrated.push(cols[m]);
+      }
+      header = sheet.getRange(1, 1, 1, cols.length).getValues()[0];
+    }
     var ok = cols.every(function (c, i) { return header[i] === c; });
     if (created) {
       sheet.setFrozenRows(1);
@@ -63,7 +82,7 @@ function ensureSchema_() {
         if (!NUMERIC_COLS[c]) sheet.getRange(2, i + 1, Math.max(sheet.getMaxRows() - 1, 1), 1).setNumberFormat('@');
       });
     }
-    report[name] = created ? 'created' : (ok ? 'ok' : 'HEADER MISMATCH — do not edit header rows');
+    report[name] = created ? 'created' : (migrated.length ? 'migrated (+' + migrated.join(', ') + ')' : (ok ? 'ok' : 'HEADER MISMATCH — do not edit header rows'));
   });
   // remove the default empty sheet of a brand-new spreadsheet
   var def = ss.getSheetByName('Sheet1');

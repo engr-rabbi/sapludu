@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.0 — Traditional rules and 6-player team matches
+- **Engine:** tokens start outside the board and need a 1 to enter; a six gives another roll only after a valid move; the third consecutive six is cancelled;
+  `RuleSet` (TRADITIONAL default, CLASSIC kept); teams (`validateTeamSetup`, `interleaveByTeam`, team standings, forfeit resolution); 6 token colours.
+- **Server:** rooms for 2–6 players; modes individual / team (2×2, 2×3, 3×2) with first-finisher or all-members win; private/public rooms; room settings,
+  team join, host assignment, auto-balance, start validation; invitations to a team (friends persisted, other online players live); public-room and
+  online-player overview; roll ids for idempotency; moves numbered; new events (`roll:blocked`, `roll:cancelled`, `player:finished`).
+- **Apps Script:** replay validator ported to the new rules (+teams), team Elo, 6-player recording, new `team`/`gameMode`/`teamCount`/`teamWin`/`winnerTeam` columns with additive migration.
+- **Web:** token yard, six-streak indicator, entry/blocked/cancelled banners, team rings and letters on pawns, team scoreboard, active-team chip, team lobby (roster, settings,
+  invites, public rooms, online players), team result screen. No chat/messaging UI exists anywhere (enforced by a test).
+- Tests: engine 39, Apps Script 56 (incl. replay ≡ engine on 1,100 random games), server 34, browser suites for rules and a full 4-player team match.
+
 ## 1.0.1 — Token drop fix
 - **Fixed the "pawn falls from above" effect.** When a move finished (and when the board first rendered), the pawn was re-created as a new
   element with no starting position, so Framer Motion animated it in from the board's top-left corner down to its square. The re-created pawn now

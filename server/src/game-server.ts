@@ -13,13 +13,15 @@
 import { createServer, type Server as HttpServer } from "node:http";
 import { randomBytes, randomInt, createHash } from "node:crypto";
 import { Server as IOServer, type Socket } from "socket.io";
-import { createGame, applyRoll, EngineError } from "@sapludu/engine/engine";
+import {
+  applyRoll, completeByForfeit, createGame, EngineError, getPlayerPlacements, getTeamStandings, interleaveByTeam, validateTeamSetup,
+} from "@sapludu/engine/engine";
 import { DEFAULT_BOARD } from "@sapludu/engine/board";
-import type { GameState, TokenColor } from "@sapludu/engine/types";
+import { MAX_PLAYERS, TOKEN_COLOR_LIST, type GameMode, type GameState, type TeamWinRule, type TokenColor } from "@sapludu/engine/types";
 import type { ServerConfig } from "./config.ts";
 import { GasError, ResultQueue, type GasClient, type RecordGamePayload, type VerifiedUser } from "./gas.ts";
 
-const COLORS: TokenColor[] = ["red", "green", "yellow", "purple"];
+const COLORS: TokenColor[] = TOKEN_COLOR_LIST;
 /** 6-char room codes without confusing characters (no I, L, O, 0, 1). */
 const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const MM_START_DELAY_MS = 1200;
@@ -35,10 +37,12 @@ interface Session {
   socketId: string;
   roomCode: string | null;
   mmQueued: boolean;
+  rating: number;
   /** token bucket */
   tokens: number;
   tokensAt: number;
   lastRollAt: number;
+  inviteTimes?: number[];
 }
 
 interface RoomPlayer {
@@ -48,16 +52,29 @@ interface RoomPlayer {
   color: TokenColor;
   ready: boolean;
   connected: boolean;
+  /** team matches: 0-based team index, null = not on a team yet */
+  team: number | null;
+  rating: number;
 }
 
-interface Room {
+type Visibility = "private" | "public";
+
+interface RoomConfig {
+  maxPlayers: number;
+  mode: GameMode;
+  teamCount: number; // 0 for individual rooms
+  teamWin: TeamWinRule;
+  visibility: Visibility;
+}
+
+interface Room extends RoomConfig {
   code: string;
   hostId: string;
-  maxPlayers: number;
   status: "lobby" | "active" | "completed";
   players: RoomPlayer[];
   autoReady: boolean;
-  game: { id: string; state: GameState; turnTimer: Timer | null; startedAt: number } | null;
+  /** rollIds already accepted (idempotency) */
+  game: { id: string; state: GameState; turnTimer: Timer | null; startedAt: number; rollIds: string[] } | null;
   matchReported: boolean;
   timers: Map<string, Timer>; // playerId → disconnect / lobby-grace timer
   deleteTimer: Timer | null;
@@ -69,6 +86,8 @@ interface CompletedResult {
   userId: string | null;
   placement: number;
   position: number;
+  team: number | null;
+  finished: boolean;
   ratingBefore: number | null;
   ratingAfter: number | null;
 }
@@ -87,7 +106,12 @@ function asRecord(v: unknown): Record<string, unknown> | null {
 }
 const isColor = (v: unknown): v is TokenColor => typeof v === "string" && (COLORS as string[]).includes(v);
 
-export function createGameServer(cfg: ServerConfig, gas: GasClient, logger: (m: string) => void = console.log): GameServer {
+/** Test seam only: production always uses crypto randomness. */
+export interface ServerDeps {
+  rollDice?: () => number;
+}
+
+export function createGameServer(cfg: ServerConfig, gas: GasClient, logger: (m: string) => void = console.log, deps: ServerDeps = {}): GameServer {
   const log = (m: string) => logger(m);
 
   const sessions = new Map<string, Session>(); // socketId → Session
@@ -149,12 +173,68 @@ export function createGameServer(cfg: ServerConfig, gas: GasClient, logger: (m: 
     return COLORS.find((c) => !taken.has(c)) ?? "red";
   };
 
+  // ───────────── team helpers ─────────────
+
+  /** how many players one team may hold (rooms are sized so that capacity × teams = maxPlayers) */
+  const teamCap = (room: Room) => (room.mode === "team" ? Math.floor(room.maxPlayers / room.teamCount) : 0);
+  const teamMembers = (room: Room, team: number) => room.players.filter((p) => p.team === team);
+
+  /** Why the match cannot start yet (player count / team layout), or null. Single source of truth for server and UI. */
+  function startIssue(room: Room): { code: string; message: string } | null {
+    if (room.players.length < 2) return { code: "NOT_ENOUGH_PLAYERS", message: "Need at least 2 players to start" };
+    if (room.mode === "team") {
+      const issue = validateTeamSetup(room.players.map((p) => p.team), room.teamCount);
+      if (issue) return { code: "INVALID_TEAMS", message: issue.message };
+    }
+    return null;
+  }
+
+  /** The team a new player should join: their invited team if it has room, otherwise the emptiest team. */
+  function pickTeamFor(room: Room, preferred: number | null): number | null {
+    const cap = teamCap(room);
+    if (preferred !== null && preferred >= 0 && preferred < room.teamCount && teamMembers(room, preferred).length < cap) return preferred;
+    let best: number | null = null;
+    for (let t = 0; t < room.teamCount; t++) {
+      const size = teamMembers(room, t).length;
+      if (size >= cap) continue;
+      if (best === null || size < teamMembers(room, best).length) best = t;
+    }
+    return best;
+  }
+
+  /** Automatic balancing: equal head-counts first, then even total rating (strongest players placed first). */
+  function balanceTeams(room: Room) {
+    const sizes = new Array<number>(room.teamCount).fill(0);
+    const sums = new Array<number>(room.teamCount).fill(0);
+    const cap = teamCap(room);
+    const order = [...room.players].sort((a, b) => b.rating - a.rating || a.playerId.localeCompare(b.playerId));
+    for (const p of order) {
+      let best = -1;
+      for (let t = 0; t < room.teamCount; t++) {
+        if (sizes[t]! >= cap) continue;
+        if (best < 0 || sizes[t]! < sizes[best]! || (sizes[t] === sizes[best] && sums[t]! < sums[best]!)) best = t;
+      }
+      p.team = best < 0 ? null : best;
+      if (best >= 0) {
+        sizes[best]!++;
+        sums[best]! += p.rating;
+      }
+    }
+  }
+
   function roomPayload(room: Room) {
+    const issue = room.status === "lobby" ? startIssue(room) : null;
     return {
       room: {
         code: room.code,
         maxPlayers: room.maxPlayers,
         status: room.status,
+        mode: room.mode,
+        teamCount: room.teamCount,
+        teamWin: room.teamWin,
+        visibility: room.visibility,
+        teamCap: teamCap(room),
+        startIssue: issue,
         players: room.players.map((p) => ({
           sessionId: p.playerId,
           userId: p.playerId,
@@ -164,11 +244,55 @@ export function createGameServer(cfg: ServerConfig, gas: GasClient, logger: (m: 
           ready: p.ready,
           connected: p.connected,
           isHost: p.playerId === room.hostId,
+          team: p.team,
         })),
       },
     };
   }
-  const emitRoom = (room: Room) => io.to(room.code).emit("room:state", roomPayload(room));
+  const emitRoom = (room: Room) => {
+    io.to(room.code).emit("room:state", roomPayload(room));
+    scheduleLobby();
+  };
+
+  // ───────────── lobby overview (public rooms + who is online) ─────────────
+  // Read-only information shown on the Online screen. Players can never send each other text, voice or any other
+  // free-form communication — the only things that travel between players are game actions and their results.
+
+  const lobbySubs = new Set<string>(); // socket ids viewing the Online screen
+  let lobbyTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function lobbySnapshot() {
+    const roomsOut = [...rooms.values()]
+      .filter((r) => r.status === "lobby" && r.visibility === "public")
+      .map((r) => {
+        const host = r.players.find((p) => p.playerId === r.hostId);
+        return {
+          code: r.code, hostName: host?.displayName ?? "?", hostPicture: host?.picture ?? "", players: r.players.length, maxPlayers: r.maxPlayers,
+          mode: r.mode, teamCount: r.teamCount, teamWin: r.teamWin, full: r.players.length >= r.maxPlayers,
+        };
+      })
+      .slice(0, 50);
+    const online = [...sessions.values()].slice(0, 200).map((s) => {
+      const room = s.roomCode ? rooms.get(s.roomCode) : undefined;
+      const state = room ? (room.status === "active" ? "playing" : "lobby") : s.mmQueued ? "searching" : "idle";
+      return { id: s.playerId, name: s.displayName, picture: s.picture, state };
+    });
+    return { rooms: roomsOut, online, onlineCount: sessions.size };
+  }
+
+  function broadcastLobby() {
+    if (lobbySubs.size === 0) return;
+    const snap = lobbySnapshot();
+    for (const id of lobbySubs) io.sockets.sockets.get(id)?.emit("lobby:overview", snap);
+  }
+
+  function scheduleLobby() {
+    if (lobbyTimer || lobbySubs.size === 0) return;
+    lobbyTimer = setTimeout(() => {
+      lobbyTimer = null;
+      broadcastLobby();
+    }, 250);
+  }
 
   function clearTimers(room: Room) {
     stopTurnTimer(room);
@@ -181,6 +305,7 @@ export function createGameServer(cfg: ServerConfig, gas: GasClient, logger: (m: 
     clearTimers(room);
     for (const p of room.players) if (playerRoom.get(p.playerId) === room.code) playerRoom.delete(p.playerId);
     rooms.delete(room.code);
+    scheduleLobby();
     log(`[room] ${room.code} deleted (${reason})`);
   }
 
@@ -206,36 +331,55 @@ export function createGameServer(cfg: ServerConfig, gas: GasClient, logger: (m: 
   }
 
   /** Used by `dice:roll` and the turn-timeout auto roll. Synchronous ⇒ duplicate rolls are impossible. */
-  function performRoll(room: Room, playerIndex: number, sender: Socket | null) {
+  function performRoll(room: Room, playerIndex: number, sender: Socket | null, rollId: string | null = null) {
     if (!room.game || room.status !== "active") return;
-    const dice = randomInt(1, 7); // the ONLY source of randomness for online games
+    const dice = deps.rollDice ? deps.rollDice() : randomInt(1, 7); // the ONLY source of randomness for online games (crypto unless a test injects one)
     try {
-      const outcome = applyRoll(room.game.state, playerIndex, dice);
+      const prevState = room.game.state;
+      const outcome = applyRoll(prevState, playerIndex, dice);
+      const record = outcome.next.moves[outcome.next.moves.length - 1]!;
       const move = outcome.events.find((e) => e.type === "move");
-      io.to(room.code).emit("dice:result", { playerIndex, dice });
+      const extra = outcome.events.find((e) => e.type === "extraTurn");
+      const moveNo = outcome.next.turnCount;
+      const playerName = prevState.players[playerIndex]?.name ?? `P${playerIndex}`;
+      io.to(room.code).emit("dice:result", {
+        playerIndex, dice, moveNo, rollId, kind: record.kind, sixStreak: outcome.next.sixStreak ?? 0, position: record.toPos,
+      });
       if (move && move.type === "move") {
         io.to(room.code).emit("player:moved", {
           playerIndex: move.playerIndex,
-          playerName: room.game.state.players[playerIndex]?.name ?? `P${playerIndex}`,
+          playerName,
           dice,
           from: move.from,
           to: move.to,
           path: move.path,
           kind: move.kind,
           version: outcome.next.version,
+          moveNo,
         });
+      }
+      for (const ev of outcome.events) {
+        if (ev.type === "blocked") io.to(room.code).emit("roll:blocked", { playerIndex, playerName, dice, needed: ev.needed, moveNo });
+        if (ev.type === "tripleSix") io.to(room.code).emit("roll:cancelled", { playerIndex, playerName, dice, position: ev.position, moveNo });
+        if (ev.type === "finish") io.to(room.code).emit("player:finished", { playerIndex, playerName, rank: ev.rank, team: outcome.next.players[playerIndex]?.team ?? null, moveNo });
       }
       room.game.state = outcome.next;
 
-      if (outcome.events.some((e) => e.type === "win")) {
+      if (outcome.next.status === "completed") {
         stopTurnTimer(room);
         completeMatch(room, false, null);
         return;
       }
-      if (outcome.events.some((e) => e.type === "extraTurn")) {
-        io.to(room.code).emit("turn:changed", { playerIndex, reason: "extra-turn" });
+      if (extra && extra.type === "extraTurn") {
+        io.to(room.code).emit("turn:changed", { playerIndex, reason: "extra-turn", sixStreak: extra.sixStreak, moveNo });
       } else {
-        io.to(room.code).emit("turn:changed", { playerIndex: outcome.next.current, reason: "no-six" });
+        const sw = outcome.events.find((e) => e.type === "turnSwitch");
+        io.to(room.code).emit("turn:changed", {
+          playerIndex: outcome.next.current,
+          reason: sw && sw.type === "turnSwitch" ? sw.reason : "no-six",
+          sixStreak: 0,
+          moveNo,
+        });
       }
       startTurnTimer(room);
     } catch (err) {
@@ -249,20 +393,33 @@ export function createGameServer(cfg: ServerConfig, gas: GasClient, logger: (m: 
   }
 
   function startGame(room: Room): boolean {
-    if (room.status !== "lobby" || room.game || room.players.length < 2) return false;
+    if (room.status !== "lobby" || room.game) return false;
+    const issue = startIssue(room);
+    if (issue) {
+      io.to(room.code).emit("error", issue);
+      return false;
+    }
+    // team matches: seat the players so that teams alternate (A1 B1 C1 A2 …); the room order IS the engine's turn order
+    if (room.mode === "team") room.players = interleaveByTeam(room.players, room.teamCount);
     let state: GameState;
     const gameId = "g-" + randomBytes(8).toString("hex");
     try {
       state = createGame({
         id: gameId,
-        players: room.players.map((p) => ({ id: p.playerId, name: p.displayName.slice(0, MAX_NAME_LEN), color: p.color, isAI: false, connected: true })),
+        players: room.players.map((p) => ({
+          id: p.playerId, name: p.displayName.slice(0, MAX_NAME_LEN), color: p.color, isAI: false, connected: true,
+          team: room.mode === "team" ? p.team : null,
+        })),
         board: DEFAULT_BOARD,
+        mode: room.mode,
+        teamCount: room.mode === "team" ? room.teamCount : undefined,
+        teamWin: room.teamWin,
       });
     } catch (err) {
       io.to(room.code).emit("error", err instanceof EngineError ? { code: err.code, message: err.message } : { code: "INTERNAL", message: "Failed to start the game" });
       return false;
     }
-    room.game = { id: gameId, state, turnTimer: null, startedAt: Date.now() };
+    room.game = { id: gameId, state, turnTimer: null, startedAt: Date.now(), rollIds: [] };
     room.status = "active";
     emitRoom(room);
     io.to(room.code).emit("game:start", { state });
@@ -272,7 +429,7 @@ export function createGameServer(cfg: ServerConfig, gas: GasClient, logger: (m: 
       roomCode: room.code,
       players: room.players.map((p) => ({ playerId: p.playerId, name: p.displayName })),
     });
-    log(`[game] ${room.code} started (${gameId}) — ${state.players.map((p) => `${p.name}(${p.color})`).join(", ")}`);
+    log(`[game] ${room.code} started (${gameId}) ${room.mode}${room.mode === "team" ? `×${room.teamCount}/${room.teamWin}` : ""} — ${state.players.map((p) => `${p.name}(${p.color}${p.team !== null && p.team !== undefined ? `/T${p.team}` : ""})`).join(", ")}`);
     return true;
   }
 
@@ -285,48 +442,57 @@ export function createGameServer(cfg: ServerConfig, gas: GasClient, logger: (m: 
     clearTimers(room);
     room.status = "completed";
     room.matchReported = true;
-    const state = game.state;
-    const n = state.players.length;
+    const n = game.state.players.length;
 
-    let winnerIndex: number;
-    let finalState = state;
+    // the engine decides the outcome (also for forfeits) — the server only supplies who is still connected
+    const finalState = forfeited && forfeiterIndex !== null ? completeByForfeit(game.state, forfeiterIndex, room.players.map((p) => p.connected)) : game.state;
+    game.state = finalState;
+    const winnerIndex = finalState.winnerIndex ?? 0;
+    const winnerTeam = finalState.mode === "team" ? (finalState.winnerTeam ?? null) : null;
+    const standings = getTeamStandings(finalState);
+
     const placementOf = new Map<number, number>();
+    for (const p of getPlayerPlacements(finalState)) placementOf.set(p.playerIndex, p.placement);
     if (forfeited && forfeiterIndex !== null) {
-      const others = state.players.map((p, i) => ({ i, pos: p.position, connected: room.players[i]?.connected ?? false })).filter((x) => x.i !== forfeiterIndex);
-      const pool = others.filter((x) => x.connected).length ? others.filter((x) => x.connected) : others;
-      pool.sort((a, b) => b.pos - a.pos);
-      winnerIndex = pool[0]?.i ?? forfeiterIndex;
-      finalState = { ...state, status: "completed", winnerIndex, version: state.version + 1 };
-      game.state = finalState;
-      others.sort((a, b) => (a.i === winnerIndex ? 1000 : b.i === winnerIndex ? -1000 : 0) || b.pos - a.pos);
-      others.forEach((o, rank) => placementOf.set(o.i, rank + 1));
-      placementOf.set(forfeiterIndex, n);
-    } else {
-      winnerIndex = state.winnerIndex ?? 0;
-      [...state.players.keys()]
-        .sort((a, b) => (b === winnerIndex ? 1000 : state.players[b]!.position) - (a === winnerIndex ? 1000 : state.players[a]!.position))
-        .forEach((idx, rank) => placementOf.set(idx, rank + 1));
+      // whoever quit finishes last, whatever square they were on
+      if (finalState.mode === "team") {
+        const lostTeam = finalState.players[forfeiterIndex]!.team ?? 0;
+        const ranked = standings.filter((s) => s.team !== lostTeam).map((s) => s.team).concat(lostTeam);
+        finalState.players.forEach((p, i) => placementOf.set(i, ranked.indexOf(p.team ?? 0) + 1));
+      } else {
+        const order = [...placementOf.entries()].sort((a, b) => a[1] - b[1]).map(([i]) => i).filter((i) => i !== forfeiterIndex).concat(forfeiterIndex);
+        order.forEach((idx, rank) => placementOf.set(idx, rank + 1));
+      }
     }
 
-    const results: CompletedResult[] = state.players.map((p, i) => ({
+    const results: CompletedResult[] = finalState.players.map((p, i) => ({
       playerIndex: i,
       name: p.name,
       userId: room.players[i]?.playerId ?? null,
-      placement: placementOf.get(i) ?? i + 1,
+      placement: placementOf.get(i) ?? n,
       position: p.position,
+      team: finalState.mode === "team" ? (p.team ?? 0) : null,
+      finished: p.finished === true,
       ratingBefore: null,
       ratingAfter: null,
     }));
 
     // 1) tell everybody immediately — never wait for Google
-    io.to(room.code).emit("game:completed", { state: finalState, results, winnerIndex, forfeited });
-    log(`[match] ${room.code} completed — winner p${winnerIndex}${forfeited ? " (forfeit)" : ""}, ${state.moves.length} moves`);
+    io.to(room.code).emit("game:completed", {
+      state: finalState, results, winnerIndex, winnerTeam, teams: standings, mode: finalState.mode ?? "individual", forfeited,
+    });
+    log(`[match] ${room.code} completed — winner p${winnerIndex}${winnerTeam !== null ? ` (team ${winnerTeam})` : ""}${forfeited ? " (forfeit)" : ""}, ${finalState.moves.length} moves`);
 
     // 2) persist asynchronously with retries
+    const teamMode = finalState.mode === "team";
     const payload: RecordGamePayload = {
       gameId: game.id,
       roomCode: room.code,
       forfeited,
+      mode: teamMode ? "team" : "individual",
+      teamCount: teamMode ? (finalState.teamCount ?? 0) : 0,
+      teamWin: teamMode ? (finalState.teamWin ?? "first") : "",
+      winnerTeam: winnerTeam ?? -1,
       winnerSeat: winnerIndex,
       startedAt: new Date(game.startedAt).toISOString(),
       endedAt: new Date().toISOString(),
@@ -334,11 +500,12 @@ export function createGameServer(cfg: ServerConfig, gas: GasClient, logger: (m: 
         seat: r.playerIndex,
         playerId: r.userId ?? "",
         name: r.name.slice(0, MAX_NAME_LEN),
-        color: state.players[r.playerIndex]!.color,
+        color: finalState.players[r.playerIndex]!.color,
+        ...(teamMode ? { team: r.team ?? 0 } : {}),
         finalPosition: r.position,
         placement: r.placement,
       })),
-      moves: state.moves.map((m) => ({ seat: m.playerIndex, dice: m.dice, fromPos: m.fromPos, toPos: m.toPos, kind: m.kind })),
+      moves: finalState.moves.map((m) => ({ seat: m.playerIndex, dice: m.dice, fromPos: m.fromPos, toPos: m.toPos, kind: m.kind })),
     };
     queue.enqueue("recordGame", game.id, payload);
 
@@ -395,20 +562,59 @@ export function createGameServer(cfg: ServerConfig, gas: GasClient, logger: (m: 
     return false;
   }
 
-  function newRoom(host: Session, maxPlayers: number, autoReady: boolean): Room {
+  function newRoom(host: Session, config: RoomConfig, autoReady: boolean): Room {
     const room: Room = {
-      code: newCode(), hostId: host.playerId, maxPlayers, status: "lobby", players: [], autoReady, game: null,
+      ...config, code: newCode(), hostId: host.playerId, status: "lobby", players: [], autoReady, game: null,
       matchReported: false, timers: new Map(), deleteTimer: null,
     };
     rooms.set(room.code, room);
     return room;
   }
 
-  function seat(room: Room, s: Session, socket: Socket) {
-    room.players.push({ playerId: s.playerId, displayName: s.displayName, picture: s.picture, color: freeColor(room), ready: room.autoReady, connected: true });
+  function seat(room: Room, s: Session, socket: Socket, preferredTeam: number | null = null) {
+    const player: RoomPlayer = {
+      playerId: s.playerId, displayName: s.displayName, picture: s.picture, color: freeColor(room), ready: room.autoReady, connected: true,
+      team: null, rating: s.rating,
+    };
+    room.players.push(player);
+    if (room.mode === "team") player.team = pickTeamFor(room, preferredTeam);
     s.roomCode = room.code;
     playerRoom.set(s.playerId, room.code);
     socket.join(room.code);
+  }
+
+  const defaultConfig = (): RoomConfig => ({ maxPlayers: 2, mode: "individual", teamCount: 0, teamWin: "first", visibility: "private" });
+
+  /**
+   * Validate lobby settings. `patch` is untrusted client input; `base` is the current (valid) configuration.
+   * Throws {code,message} for anything unsupported.
+   */
+  function resolveConfig(patch: Record<string, unknown>, base: RoomConfig, players: number): RoomConfig {
+    const bad = (code: string, message: string): never => {
+      throw { code, message };
+    };
+    const mode: GameMode = patch.mode === undefined ? base.mode : patch.mode === "team" || patch.mode === "individual" ? patch.mode : bad("VALIDATION", "Unknown game mode");
+    let maxPlayers = base.maxPlayers;
+    if (patch.maxPlayers !== undefined) {
+      const m = patch.maxPlayers;
+      if (typeof m !== "number" || !Number.isInteger(m) || m < 2 || m > MAX_PLAYERS) bad("VALIDATION", `Rooms hold 2 to ${MAX_PLAYERS} players`);
+      maxPlayers = m as number;
+    }
+    let teamCount = 0;
+    if (mode === "team") {
+      if (maxPlayers !== 4 && maxPlayers !== 6) {
+        if (patch.maxPlayers !== undefined) bad("TEAM_SIZE", "Team matches need a room for 4 or 6 players");
+        maxPlayers = players <= 4 ? 4 : 6; // switching an existing room to teams
+      }
+      const wanted = patch.teamCount !== undefined ? patch.teamCount : base.teamCount || 2;
+      if (wanted !== 2 && wanted !== 3) bad("VALIDATION", "Team matches use 2 or 3 teams");
+      teamCount = wanted as number;
+      if (maxPlayers % teamCount !== 0) bad("TEAM_SIZE", `${maxPlayers} players cannot be split into ${teamCount} equal teams`);
+    }
+    const teamWin: TeamWinRule = patch.teamWin === undefined ? base.teamWin : patch.teamWin === "first" || patch.teamWin === "all" ? patch.teamWin : bad("VALIDATION", "Unknown team win rule");
+    const visibility: Visibility = patch.visibility === undefined ? base.visibility : patch.visibility === "public" || patch.visibility === "private" ? patch.visibility : bad("VALIDATION", "Unknown visibility");
+    if (players > maxPlayers) bad("ROOM_TOO_SMALL", `${players} players are already in the room`);
+    return { maxPlayers, mode, teamCount, teamWin, visibility };
   }
 
   // ───────────── matchmaking ─────────────
@@ -431,7 +637,7 @@ export function createGameServer(cfg: ServerConfig, gas: GasClient, logger: (m: 
         for (const e of entries.reverse()) mmQueue.unshift(e.s.playerId);
         return;
       }
-      const room = newRoom(entries[0]!.s, entries.length, true);
+      const room = newRoom(entries[0]!.s, { ...defaultConfig(), maxPlayers: entries.length }, true);
       for (const { s, socket } of entries) {
         seat(room, s, socket);
         s.mmQueued = false;
@@ -528,11 +734,12 @@ export function createGameServer(cfg: ServerConfig, gas: GasClient, logger: (m: 
       }
       const s: Session = {
         playerId: user.playerId, displayName: user.displayName, picture: user.picture, role: user.role, socketId: socket.id,
-        roomCode: playerRoom.get(user.playerId) ?? null, mmQueued: false, tokens: 30, tokensAt: Date.now(), lastRollAt: 0,
+        roomCode: playerRoom.get(user.playerId) ?? null, mmQueued: false, rating: user.rating ?? 1000, tokens: 30, tokensAt: Date.now(), lastRollAt: 0,
       };
       sessions.set(socket.id, s);
       byPlayer.set(user.playerId, socket.id);
       socket.emit("hello:ok", { sessionId: user.playerId, displayName: user.displayName, picture: user.picture });
+      scheduleLobby();
       log(`[session] ${user.playerId} (${user.displayName}) connected`);
 
       // reconnect into an existing room
@@ -566,30 +773,118 @@ export function createGameServer(cfg: ServerConfig, gas: GasClient, logger: (m: 
       const s = requireSession(socket);
       if (!s || !ensureFree(s, socket)) return;
       const d = asRecord(raw) ?? {};
-      const max = [2, 3, 4].includes(d.maxPlayers as number) ? (d.maxPlayers as number) : 2;
+      let config: RoomConfig;
+      try {
+        // team rooms default to 4 players, individual rooms to 2 (as before)
+        const base = defaultConfig();
+        config = resolveConfig({ ...d, maxPlayers: d.maxPlayers ?? (d.mode === "team" ? 4 : 2) }, base, 0);
+      } catch (e) {
+        const err = e as { code?: string; message?: string };
+        return fail(socket, err.code ?? "VALIDATION", err.message ?? "Invalid room settings");
+      }
       removeFromQueue(s.playerId);
       s.mmQueued = false;
-      const room = newRoom(s, max, false);
+      const room = newRoom(s, config, false);
       seat(room, s, socket);
       socket.emit("room:state", roomPayload(room));
-      log(`[room] ${room.code} created by ${s.displayName} (max ${max})`);
+      scheduleLobby();
+      log(`[room] ${room.code} created by ${s.displayName} (${config.mode}${config.mode === "team" ? `×${config.teamCount}` : ""}, max ${config.maxPlayers}, ${config.visibility})`);
     });
 
     onEvent(socket, "room:join", (raw) => {
       const s = requireSession(socket);
       if (!s) return;
-      const code = typeof asRecord(raw)?.code === "string" ? (asRecord(raw)!.code as string).trim().toUpperCase() : "";
+      const d = asRecord(raw) ?? {};
+      const code = typeof d.code === "string" ? d.code.trim().toUpperCase() : "";
       if (!/^[A-Z0-9]{6}$/.test(code)) return fail(socket, "ROOM_NOT_FOUND", "Room not found — check the code");
       if (!ensureFree(s, socket)) return;
       const room = rooms.get(code);
       if (!room) return fail(socket, "ROOM_NOT_FOUND", "Room not found — check the code");
-      if (room.status !== "lobby") return fail(socket, "GAME_STARTED", "The game already started");
+      if (room.status !== "lobby") return fail(socket, "GAME_STARTED", "The game already started"); // no spectators
       if (room.players.length >= room.maxPlayers) return fail(socket, "ROOM_FULL", "This room is full");
       removeFromQueue(s.playerId);
       s.mmQueued = false;
-      seat(room, s, socket);
+      const wanted = typeof d.team === "number" && Number.isInteger(d.team) ? d.team : null;
+      seat(room, s, socket, wanted);
       emitRoom(room);
       log(`[room] ${code} joined by ${s.displayName}`);
+    });
+
+    /** Host changes the lobby settings (mode, teams, win rule, size, visibility). Lobby only. */
+    onEvent(socket, "room:config", (raw) => {
+      const s = requireSession(socket);
+      const room = s && roomOf(s);
+      if (!s || !room) return;
+      if (room.status !== "lobby") return fail(socket, "GAME_STARTED", "The game already started");
+      if (room.hostId !== s.playerId) return fail(socket, "NOT_HOST", "Only the host can change the room settings");
+      let next: RoomConfig;
+      try {
+        next = resolveConfig(asRecord(raw) ?? {}, room, room.players.length);
+      } catch (e) {
+        const err = e as { code?: string; message?: string };
+        return fail(socket, err.code ?? "VALIDATION", err.message ?? "Invalid room settings");
+      }
+      const layoutChanged = next.mode !== room.mode || next.teamCount !== room.teamCount || next.maxPlayers !== room.maxPlayers;
+      Object.assign(room, next);
+      if (room.mode === "individual") for (const p of room.players) p.team = null;
+      else if (layoutChanged) balanceTeams(room); // nobody is ever left on a team slot that no longer exists
+      emitRoom(room);
+    });
+
+    /** A player moves themselves to a team (a player is always on exactly one team). */
+    onEvent(socket, "room:team", (raw) => {
+      const s = requireSession(socket);
+      const room = s && roomOf(s);
+      if (!s || !room) return;
+      if (room.status !== "lobby") return fail(socket, "GAME_STARTED", "The game already started");
+      if (room.mode !== "team") return fail(socket, "NOT_TEAM_ROOM", "This room is not a team match");
+      const team = asRecord(raw)?.team;
+      if (typeof team !== "number" || !Number.isInteger(team) || team < 0 || team >= room.teamCount) return fail(socket, "VALIDATION", "Unknown team");
+      const me = room.players.find((p) => p.playerId === s.playerId);
+      if (!me) return;
+      if (me.team !== team && teamMembers(room, team).length >= teamCap(room)) return fail(socket, "TEAM_FULL", "That team is full");
+      me.team = team;
+      me.ready = room.autoReady ? true : me.ready;
+      emitRoom(room);
+    });
+
+    /** Host manually assigns (or unassigns) any player. */
+    onEvent(socket, "room:assign", (raw) => {
+      const s = requireSession(socket);
+      const room = s && roomOf(s);
+      if (!s || !room) return;
+      if (room.status !== "lobby") return fail(socket, "GAME_STARTED", "The game already started");
+      if (room.hostId !== s.playerId) return fail(socket, "NOT_HOST", "Only the host can assign teams");
+      if (room.mode !== "team") return fail(socket, "NOT_TEAM_ROOM", "This room is not a team match");
+      const d = asRecord(raw) ?? {};
+      const target = room.players.find((p) => p.playerId === d.playerId);
+      if (!target) return fail(socket, "NOT_IN_ROOM", "That player is not in the room");
+      const team = d.team === null ? null : d.team;
+      if (team !== null && (typeof team !== "number" || !Number.isInteger(team) || team < 0 || team >= room.teamCount)) return fail(socket, "VALIDATION", "Unknown team");
+      if (team !== null && target.team !== team && teamMembers(room, team).length >= teamCap(room)) return fail(socket, "TEAM_FULL", "That team is full");
+      target.team = team;
+      emitRoom(room);
+    });
+
+    /** Host: automatic team balancing (equal head-counts, then even total rating). */
+    onEvent(socket, "room:balance", () => {
+      const s = requireSession(socket);
+      const room = s && roomOf(s);
+      if (!s || !room) return;
+      if (room.status !== "lobby") return fail(socket, "GAME_STARTED", "The game already started");
+      if (room.hostId !== s.playerId) return fail(socket, "NOT_HOST", "Only the host can balance the teams");
+      if (room.mode !== "team") return fail(socket, "NOT_TEAM_ROOM", "This room is not a team match");
+      balanceTeams(room);
+      emitRoom(room);
+    });
+
+    onEvent(socket, "lobby:subscribe", () => {
+      if (!requireSession(socket)) return;
+      lobbySubs.add(socket.id);
+      socket.emit("lobby:overview", lobbySnapshot());
+    });
+    onEvent(socket, "lobby:unsubscribe", () => {
+      lobbySubs.delete(socket.id);
     });
 
     onEvent(socket, "room:leave", () => {
@@ -641,13 +936,14 @@ export function createGameServer(cfg: ServerConfig, gas: GasClient, logger: (m: 
       if (!room) return fail(socket, "NOT_IN_ROOM", "You are not in a room");
       if (room.hostId !== s.playerId) return fail(socket, "NOT_HOST", "Only the host can start the game");
       if (room.status !== "lobby" || room.game) return fail(socket, "GAME_STARTED", "The game already started");
-      if (room.players.length < 2) return fail(socket, "NOT_ENOUGH_PLAYERS", "Need at least 2 players to start");
+      const issue = startIssue(room);
+      if (issue) return fail(socket, issue.code, issue.message);
       if (!room.autoReady && room.players.some((p) => !p.ready && p.playerId !== room.hostId)) return fail(socket, "NOT_ALL_READY", "Waiting for all players to be ready");
       if (room.players.some((p) => !p.connected)) return fail(socket, "PLAYER_OFFLINE", "A player is offline");
       startGame(room);
     });
 
-    onEvent(socket, "dice:roll", () => {
+    onEvent(socket, "dice:roll", (raw) => {
       const s = requireSession(socket);
       if (!s) return;
       const room = roomOf(s);
@@ -655,11 +951,24 @@ export function createGameServer(cfg: ServerConfig, gas: GasClient, logger: (m: 
       if (room.status !== "active" || !room.game || room.game.state.status !== "active") return fail(socket, "GAME_NOT_ACTIVE", "The game is not active");
       const idx = indexIn(room, s.playerId);
       if (idx < 0) return fail(socket, "NOT_IN_ROOM", "You are not in a room");
+      // Idempotency: every roll request carries a unique id. A repeat (double tap, network retry, replay) is acknowledged
+      // and ignored — it can never produce a second roll. The client never supplies a dice value.
+      const rid = asRecord(raw)?.rollId;
+      let rollId: string | null = null;
+      if (rid !== undefined && rid !== null) {
+        if (typeof rid !== "string" || !/^[A-Za-z0-9_-]{6,64}$/.test(rid)) return fail(socket, "VALIDATION", "Invalid roll id");
+        if (room.game.rollIds.includes(rid)) return void socket.emit("roll:duplicate", { rollId: rid });
+        rollId = rid;
+      }
       if (room.game.state.current !== idx) return fail(socket, "NOT_YOUR_TURN", "Not your turn");
       const now = Date.now();
       if (now - s.lastRollAt < cfg.minRollMs) return fail(socket, "TOO_FAST", "Slow down");
       s.lastRollAt = now;
-      performRoll(room, idx, socket);
+      if (rollId) {
+        room.game.rollIds.push(rollId);
+        if (room.game.rollIds.length > 200) room.game.rollIds.shift();
+      }
+      performRoll(room, idx, socket, rollId);
     });
 
     onEvent(socket, "game:forfeit", () => {
@@ -677,24 +986,55 @@ export function createGameServer(cfg: ServerConfig, gas: GasClient, logger: (m: 
       if (room?.status === "active" && room.game) socket.emit("game:state_sync", { state: room.game.state });
     });
 
+    /**
+     * Invite another online player into the room (optionally to a specific team).
+     * Any member may invite into their OWN team; the host may invite into any team. Friends get a persisted invitation
+     * (Invitations sheet); other online players get a live, non-persisted one. Invitations carry no text.
+     */
     onEvent(socket, "invite:send", async (raw) => {
       const s = requireSession(socket);
       if (!s) return;
       const room = roomOf(s);
       if (!room || room.status !== "lobby") return fail(socket, "NOT_IN_ROOM", "Open a room first");
-      if (room.hostId !== s.playerId) return fail(socket, "NOT_HOST", "Only the host can invite");
+      const me = room.players.find((p) => p.playerId === s.playerId);
+      if (!me) return fail(socket, "NOT_IN_ROOM", "Open a room first");
       if (room.players.length >= room.maxPlayers) return fail(socket, "ROOM_FULL", "This room is full");
-      const to = asRecord(raw)?.playerId;
-      if (typeof to !== "string" || to.length < 3 || to.length > 40 || to === s.playerId) return fail(socket, "VALIDATION", "Invalid friend");
+      const d = asRecord(raw) ?? {};
+      const to = d.playerId;
+      if (typeof to !== "string" || to.length < 3 || to.length > 40 || to === s.playerId) return fail(socket, "VALIDATION", "Invalid player");
+      if (room.players.some((p) => p.playerId === to)) return fail(socket, "ALREADY_IN_ROOM", "That player is already in the room");
+
+      let team: number | null = null;
+      if (room.mode === "team") {
+        const asked = d.team === undefined || d.team === null ? me.team : d.team;
+        if (asked === null || typeof asked !== "number" || !Number.isInteger(asked) || asked < 0 || asked >= room.teamCount) return fail(socket, "VALIDATION", "Unknown team");
+        if (room.hostId !== s.playerId && asked !== me.team) return fail(socket, "NOT_HOST", "You can only invite players to your own team");
+        if (teamMembers(room, asked).length >= teamCap(room)) return fail(socket, "TEAM_FULL", "That team is full");
+        team = asked;
+      } else if (room.hostId !== s.playerId) {
+        return fail(socket, "NOT_HOST", "Only the host can invite");
+      }
+
+      // anti-spam: at most 10 invitations per minute per sender
+      const now = Date.now();
+      s.inviteTimes = (s.inviteTimes ?? []).filter((x) => now - x < 60_000);
+      if (s.inviteTimes.length >= 10) return fail(socket, "RATE_LIMITED", "Too many invitations — wait a moment");
+      s.inviteTimes.push(now);
+
+      const target = socketOf(to);
+      let inviteId: string | null = null;
       try {
         const inv = await gas.createInvite({ fromPlayerId: s.playerId, toPlayerId: to, roomCode: room.code });
-        const target = socketOf(to);
-        target?.emit("invite:received", { inviteId: inv.inviteId, roomCode: room.code, from: { id: s.playerId, displayName: s.displayName, picture: s.picture } });
-        socket.emit("invite:sent", { playerId: to, delivered: !!target });
+        inviteId = inv.inviteId;
       } catch (e) {
         const err = e as GasError;
-        fail(socket, err.code === "NOT_FRIENDS" ? "NOT_FRIENDS" : "INVITE_FAILED", err.message);
+        if (err.code !== "NOT_FRIENDS") return fail(socket, "INVITE_FAILED", err.message);
+        if (!target) return fail(socket, "PLAYER_OFFLINE", "That player is not online (only friends can be invited while offline)");
       }
+      target?.emit("invite:received", {
+        inviteId, roomCode: room.code, team, from: { id: s.playerId, displayName: s.displayName, picture: s.picture },
+      });
+      socket.emit("invite:sent", { playerId: to, delivered: !!target, team });
     });
 
     onEvent(socket, "matchmaking:join", () => {
@@ -720,8 +1060,10 @@ export function createGameServer(cfg: ServerConfig, gas: GasClient, logger: (m: 
         const s = sessions.get(socket.id);
         if (!s) return; // replaced by a newer connection
         sessions.delete(socket.id);
+        lobbySubs.delete(socket.id);
         if (byPlayer.get(s.playerId) === socket.id) byPlayer.delete(s.playerId);
         removeFromQueue(s.playerId);
+        scheduleLobby();
         const room = roomOf(s);
         if (!room) return;
         const idx = indexIn(room, s.playerId);
@@ -769,6 +1111,8 @@ export function createGameServer(cfg: ServerConfig, gas: GasClient, logger: (m: 
         });
       }),
     async close() {
+      if (lobbyTimer) clearTimeout(lobbyTimer);
+      lobbyTimer = null;
       for (const room of rooms.values()) {
         if (room.status === "active" && room.game) queue.enqueue("gameAborted", room.game.id, { gameId: room.game.id });
         clearTimers(room);

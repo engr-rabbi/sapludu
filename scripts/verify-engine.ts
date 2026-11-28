@@ -13,7 +13,7 @@
  */
 import { applyRoll, createGame } from "../packages/engine/src/engine";
 import { DEFAULT_BOARD, squareCenter, squareToGrid, gridToSquare, WINNING_SQUARE } from "../packages/engine/src/board";
-import type { GameState } from "../packages/engine/src/types";
+import { CLASSIC_RULES, type GameState } from "../packages/engine/src/types";
 
 let failures = 0;
 function assert(cond: boolean, msg: string) {
@@ -44,6 +44,7 @@ function mkState(fromP: number[], board = DEFAULT_BOARD): GameState {
   const st = createGame({
     id: "verify",
     board,
+    rules: CLASSIC_RULES, // this script verifies the pure movement/jump math of the classic ruleset; tests/rules.test.ts covers the traditional rules
     players: fromP.map((_, i) => ({
       id: `p${i}`,
       name: `P${i}`,

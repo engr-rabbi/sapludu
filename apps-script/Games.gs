@@ -20,32 +20,94 @@ function jumpMap_() {
 }
 
 /**
- * Replays a move list against the Sapludu rules (mirrors packages/engine/src/engine.ts):
- * exact roll to finish on 100, overshoot stays, snakes/ladders resolve once, a six keeps the turn.
- * Throws ApiError if any move is inconsistent. Returns { positions, winnerSeat, turnSeat }.
+ * Team layouts: 2×2 (4 players), 2×3 (6 players), 3×2 (6 players). Mirrors validateTeamSetup() in packages/engine.
+ * Returns an error message or '' when valid.
  */
-function replayMoves_(moves, playerCount) {
+function teamSetupIssue_(teamOf, teamCount) {
+  var n = teamOf.length;
+  if (teamCount !== 2 && teamCount !== 3) return 'Team matches use 2 or 3 teams';
+  if (n < 4 || n > APP.MAX_PLAYERS) return 'Team matches need 4 or 6 players';
+  if (n % teamCount !== 0) return n + ' players cannot be split into ' + teamCount + ' equal teams';
+  var counts = [];
+  for (var i = 0; i < teamCount; i++) counts.push(0);
+  for (var k = 0; k < n; k++) {
+    var t = teamOf[k];
+    if (typeof t !== 'number' || Math.floor(t) !== t || t < 0 || t >= teamCount) return 'Every player must be assigned to a team';
+    counts[t]++;
+  }
+  var size = n / teamCount;
+  if (size < 2) return 'Each team needs at least 2 players';
+  for (var c = 0; c < counts.length; c++) if (counts[c] !== size) return 'Teams must be equal: ' + teamCount + ' teams of ' + size;
+  return '';
+}
+
+/**
+ * Replays a move list against the TRADITIONAL Sapludu rules — a line-by-line port of packages/engine/src/engine.ts:
+ *   - tokens start outside the board (0); only a 1 enters (kind "enter"); anything else is "blocked"
+ *   - exact roll to finish on 100, overshoot stays, snakes/ladders resolve once
+ *   - a six after a VALID move keeps the turn; the third consecutive six is "cancelled" (no move, turn passes)
+ *   - team matches: a finished member is skipped; teamWin "first" ends on the first finisher, "all" needs every member
+ * Throws ApiError if any move is inconsistent.
+ * cfg = { mode: 'individual'|'team', teamOf: [team per seat], teamWin: 'first'|'all' }
+ * Returns { positions, finished, winnerSeat, winnerTeam, turnSeat, streak }.
+ */
+function replayMoves_(moves, playerCount, cfg) {
+  cfg = cfg || { mode: 'individual', teamOf: [], teamWin: 'first' };
+  var teamMode = cfg.mode === 'team';
   var jumps = jumpMap_();
-  var pos = [];
-  for (var i = 0; i < playerCount; i++) pos.push(1);
-  var current = 0;
-  var winner = -1;
+  var pos = [], finished = [];
+  for (var i = 0; i < playerCount; i++) { pos.push(0); finished.push(false); }
+  var current = 0, streak = 0, winnerSeat = -1, winnerTeam = -1;
+
+  function nextActive(from) {
+    for (var step = 1; step <= playerCount; step++) {
+      var idx = (from + step) % playerCount;
+      if (!finished[idx]) return idx;
+    }
+    return (from + 1) % playerCount;
+  }
+
   for (var n = 0; n < moves.length; n++) {
     var m = moves[n];
-    if (winner >= 0) throw new ApiError('REPLAY_INVALID', 'Move ' + (n + 1) + ' occurs after the game was won', 422);
-    if (m.seat !== current) throw new ApiError('REPLAY_INVALID', 'Move ' + (n + 1) + ': wrong player turn', 422);
-    if (m.fromPos !== pos[m.seat]) throw new ApiError('REPLAY_INVALID', 'Move ' + (n + 1) + ': wrong start square', 422);
-    var raw = m.fromPos + m.dice;
-    var to, kind;
-    if (raw > 100) { to = m.fromPos; kind = 'overshoot'; }
-    else if (jumps[raw] !== undefined) { to = jumps[raw]; kind = jumps[raw] > raw ? 'ladder' : 'snake'; }
-    else { to = raw; kind = 'normal'; }
-    if (m.toPos !== to || m.kind !== kind) throw new ApiError('REPLAY_INVALID', 'Move ' + (n + 1) + ': result does not match the rules', 422);
+    var label = 'Move ' + (n + 1) + ': ';
+    if (winnerSeat >= 0) throw new ApiError('REPLAY_INVALID', 'Move ' + (n + 1) + ' occurs after the game was won', 422);
+    if (m.seat !== current) throw new ApiError('REPLAY_INVALID', label + 'wrong player turn', 422);
+    if (m.fromPos !== pos[m.seat]) throw new ApiError('REPLAY_INVALID', label + 'wrong start square', 422);
+
+    var to = m.fromPos, kind, valid = false;
+    var cancelled = m.dice === 6 && streak + 1 >= 3;
+    if (cancelled) {
+      kind = 'cancelled';
+    } else if (m.fromPos === 0) {
+      if (m.dice === 1) { kind = 'enter'; to = 1; valid = true; } else { kind = 'blocked'; }
+    } else {
+      var raw = m.fromPos + m.dice;
+      if (raw > 100) { kind = 'overshoot'; }
+      else if (jumps[raw] !== undefined) { to = jumps[raw]; kind = jumps[raw] > raw ? 'ladder' : 'snake'; valid = true; }
+      else { to = raw; kind = 'normal'; valid = true; }
+    }
+    if (m.toPos !== to || m.kind !== kind) throw new ApiError('REPLAY_INVALID', label + 'result does not match the rules', 422);
     pos[m.seat] = to;
-    if (to === 100) winner = m.seat;
-    else if (m.dice !== 6) current = (current + 1) % playerCount;
+
+    if (valid && to === 100) {
+      if (!teamMode) { winnerSeat = m.seat; streak = 0; continue; }
+      finished[m.seat] = true;
+      var team = cfg.teamOf[m.seat];
+      var done = cfg.teamWin !== 'all';
+      if (!done) {
+        done = true;
+        for (var s = 0; s < playerCount; s++) if (cfg.teamOf[s] === team && !finished[s]) done = false;
+      }
+      if (done) { winnerSeat = m.seat; winnerTeam = team; streak = 0; continue; }
+      current = nextActive(m.seat);
+      streak = 0;
+      continue;
+    }
+
+    if (m.dice === 6 && valid) { streak++; }          // extra turn: same player rolls again
+    else { current = nextActive(m.seat); streak = 0; } // turn passes
   }
-  return { positions: pos, winnerSeat: winner, turnSeat: current };
+  return { positions: pos, finished: finished, winnerSeat: winnerSeat, winnerTeam: winnerTeam, turnSeat: current, streak: streak };
 }
 
 function validateMoves_(raw, playerCount) {
@@ -55,8 +117,8 @@ function validateMoves_(raw, playerCount) {
     return {
       seat: reqInt_(m.seat, 'moves[' + i + '].seat', 0, playerCount - 1),
       dice: reqInt_(m.dice, 'moves[' + i + '].dice', 1, 6),
-      fromPos: reqInt_(m.fromPos, 'moves[' + i + '].fromPos', 1, 100),
-      toPos: reqInt_(m.toPos, 'moves[' + i + '].toPos', 1, 100),
+      fromPos: reqInt_(m.fromPos, 'moves[' + i + '].fromPos', 0, 100),
+      toPos: reqInt_(m.toPos, 'moves[' + i + '].toPos', 0, 100),
       kind: reqOneOf_(m.kind, 'moves[' + i + '].kind', APP.MOVE_KINDS)
     };
   });
@@ -95,7 +157,7 @@ function server_gameStarted_(payload) {
   var p = payload || {};
   var gameId = reqString_(p.gameId, 'gameId', 6, 64);
   var roomCode = reqString_(p.roomCode, 'roomCode', 4, 12);
-  var players = Array.isArray(p.players) ? p.players.slice(0, 4).map(function (x) {
+  var players = Array.isArray(p.players) ? p.players.slice(0, APP.MAX_PLAYERS).map(function (x) {
     return { playerId: String(x.playerId || '').slice(0, 40), name: safeText_(x.name, 40) };
   }) : [];
   return withLock_(function () {
@@ -123,9 +185,13 @@ function server_recordGame_(payload) {
   var p = payload || {};
   var gameId = reqString_(p.gameId, 'gameId', 6, 64);
   var roomCode = reqString_(p.roomCode, 'roomCode', 4, 12);
-  if (!Array.isArray(p.players) || p.players.length < 2 || p.players.length > 4) throw new ApiError('VALIDATION', 'players must have 2-4 entries', 400);
+  if (!Array.isArray(p.players) || p.players.length < 2 || p.players.length > APP.MAX_PLAYERS) throw new ApiError('VALIDATION', 'players must have 2-' + APP.MAX_PLAYERS + ' entries', 400);
   var n = p.players.length;
   var forfeited = p.forfeited === true;
+  var gameMode = p.mode === 'team' ? 'team' : 'individual';
+  var teamMode = gameMode === 'team';
+  var teamCount = teamMode ? reqInt_(p.teamCount, 'teamCount', 2, 3) : 0;
+  var teamWin = teamMode ? reqOneOf_(p.teamWin, 'teamWin', ['first', 'all']) : '';
   var winnerSeat = reqInt_(p.winnerSeat, 'winnerSeat', 0, n - 1);
 
   var seatsSeen = {};
@@ -142,23 +208,41 @@ function server_recordGame_(payload) {
       playerId: x.playerId ? reqString_(x.playerId, 'players[' + i + '].playerId', 3, 40) : '',
       name: safeText_(reqString_(x.name, 'players[' + i + '].name', 1, 60), 60),
       color: color,
-      finalPosition: reqInt_(x.finalPosition, 'players[' + i + '].finalPosition', 1, 100),
-      placement: reqInt_(x.placement, 'players[' + i + '].placement', 1, 4)
+      team: teamMode ? reqInt_(x.team, 'players[' + i + '].team', 0, teamCount - 1) : -1,
+      finalPosition: reqInt_(x.finalPosition, 'players[' + i + '].finalPosition', 0, 100),
+      placement: reqInt_(x.placement, 'players[' + i + '].placement', 1, APP.MAX_PLAYERS)
     };
   }).sort(function (a, b) { return a.seat - b.seat; });
 
+  var teamOf = players.map(function (pl) { return pl.team; });
+  if (teamMode) {
+    var issue = teamSetupIssue_(teamOf, teamCount);
+    if (issue) throw new ApiError('VALIDATION', issue, 400);
+  }
+
   var moves = validateMoves_(p.moves, n);
-  var replay = replayMoves_(moves, n);
+  var replay = replayMoves_(moves, n, { mode: gameMode, teamOf: teamOf, teamWin: teamWin });
   players.forEach(function (pl) {
     if (replay.positions[pl.seat] !== pl.finalPosition) throw new ApiError('REPLAY_INVALID', 'final position of seat ' + pl.seat + ' does not match the move history', 422);
   });
+
+  // winner: a completed replay decides it; a forfeited game may end without a winner on the board
+  var winnerTeam = teamMode ? reqInt_(p.winnerTeam, 'winnerTeam', 0, teamCount - 1) : -1;
   if (!forfeited) {
     if (replay.winnerSeat !== winnerSeat) throw new ApiError('REPLAY_INVALID', 'winner does not match the move history', 422);
-  } else if (replay.winnerSeat >= 0 && replay.winnerSeat !== winnerSeat) {
-    throw new ApiError('REPLAY_INVALID', 'winner does not match the move history', 422);
+    if (teamMode && replay.winnerTeam !== winnerTeam) throw new ApiError('REPLAY_INVALID', 'winning team does not match the move history', 422);
+  } else {
+    if (replay.winnerSeat >= 0 && replay.winnerSeat !== winnerSeat) throw new ApiError('REPLAY_INVALID', 'winner does not match the move history', 422);
+    if (teamMode && replay.winnerTeam >= 0 && replay.winnerTeam !== winnerTeam) throw new ApiError('REPLAY_INVALID', 'winning team does not match the move history', 422);
   }
   var winners = players.filter(function (pl) { return pl.placement === 1; });
-  if (winners.length !== 1 || winners[0].seat !== winnerSeat) throw new ApiError('VALIDATION', 'exactly the winner must have placement 1', 400);
+  if (teamMode) {
+    var expectedSeats = players.filter(function (pl) { return pl.team === winnerTeam; }).map(function (pl) { return pl.seat; }).join(',');
+    if (winners.map(function (pl) { return pl.seat; }).join(',') !== expectedSeats) throw new ApiError('VALIDATION', 'exactly the members of the winning team must have placement 1', 400);
+    if (players[winnerSeat].team !== winnerTeam) throw new ApiError('VALIDATION', 'winnerSeat must belong to the winning team', 400);
+  } else if (winners.length !== 1 || winners[0].seat !== winnerSeat) {
+    throw new ApiError('VALIDATION', 'exactly the winner must have placement 1', 400);
+  }
 
   return withLock_(function () {
     var games = tbl_('Games');
@@ -175,17 +259,37 @@ function server_recordGame_(payload) {
       userRows[pl.playerId] = users.getRow(row);
     });
 
-    // Elo — only for completed (non-forfeited) games with 2+ registered humans, same convention as before
+    // Elo — only for completed (non-forfeited) games with 2+ registered humans.
     var ratingAfter = {};
     registered.forEach(function (pl) { ratingAfter[pl.playerId] = userRows[pl.playerId].rating; });
     if (!forfeited && registered.length >= 2) {
-      var win = registered.filter(function (pl) { return pl.placement === 1; })[0];
-      var losers = registered.filter(function (pl) { return pl.placement !== 1; });
-      if (win && losers.length >= 1) {
-        var wBefore = userRows[win.playerId].rating;
-        var avgLoser = losers.reduce(function (a, l) { return a + userRows[l.playerId].rating; }, 0) / losers.length;
-        losers.forEach(function (l) { ratingAfter[l.playerId] = eloNew_(userRows[l.playerId].rating, wBefore, 0); });
-        ratingAfter[win.playerId] = eloNew_(wBefore, avgLoser, 1);
+      if (!teamMode) {
+        var win = registered.filter(function (pl) { return pl.placement === 1; })[0];
+        var losers = registered.filter(function (pl) { return pl.placement !== 1; });
+        if (win && losers.length >= 1) {
+          var wBefore = userRows[win.playerId].rating;
+          var avgLoser = losers.reduce(function (a, l) { return a + userRows[l.playerId].rating; }, 0) / losers.length;
+          losers.forEach(function (l) { ratingAfter[l.playerId] = eloNew_(userRows[l.playerId].rating, wBefore, 0); });
+          ratingAfter[win.playerId] = eloNew_(wBefore, avgLoser, 1);
+        }
+      } else {
+        // Team Elo: compare TEAM average ratings; every member of a team receives that team's rating change.
+        var avgOf = function (members) { return members.reduce(function (a, m) { return a + userRows[m.playerId].rating; }, 0) / members.length; };
+        var winMembers = registered.filter(function (pl) { return pl.team === winnerTeam; });
+        var loseTeams = {};
+        registered.forEach(function (pl) { if (pl.team !== winnerTeam) (loseTeams[pl.team] = loseTeams[pl.team] || []).push(pl); });
+        var loseKeys = Object.keys(loseTeams);
+        if (winMembers.length && loseKeys.length) {
+          var winAvg = avgOf(winMembers);
+          var allLosers = [];
+          loseKeys.forEach(function (k) { allLosers = allLosers.concat(loseTeams[k]); });
+          var winDelta = eloNew_(winAvg, avgOf(allLosers), 1) - Math.round(winAvg);
+          winMembers.forEach(function (m) { ratingAfter[m.playerId] = userRows[m.playerId].rating + winDelta; });
+          loseKeys.forEach(function (k) {
+            var delta = eloNew_(avgOf(loseTeams[k]), winAvg, 0) - Math.round(avgOf(loseTeams[k]));
+            loseTeams[k].forEach(function (m) { ratingAfter[m.playerId] = userRows[m.playerId].rating + delta; });
+          });
+        }
       }
     }
 
@@ -212,7 +316,8 @@ function server_recordGame_(payload) {
       }
       playerRowsOut.push({
         gameId: gameId, seat: pl.seat, playerId: pl.playerId, name: pl.name, color: pl.color,
-        finalPosition: pl.finalPosition, placement: pl.placement, ratingBefore: before, ratingAfter: after
+        finalPosition: pl.finalPosition, placement: pl.placement, ratingBefore: before, ratingAfter: after,
+        team: teamMode ? String(pl.team) : ''
       });
     });
 
@@ -221,7 +326,8 @@ function server_recordGame_(payload) {
       gameId: gameId, roomCode: roomCode, mode: 'online', status: 'completed',
       createdAt: safeIso_(p.startedAt, now), endedAt: safeIso_(p.endedAt, now),
       winnerPlayerId: winnerPl.playerId, winnerName: winnerPl.name,
-      turnCount: moves.length, forfeited: forfeited ? '1' : '', playerCount: n
+      turnCount: moves.length, forfeited: forfeited ? '1' : '', playerCount: n,
+      gameMode: gameMode, teamCount: teamCount, teamWin: teamWin, winnerTeam: teamMode ? String(winnerTeam) : ''
     });
     tbl_('GamePlayers').appendMany(playerRowsOut);
     tbl_('GameMoves').appendMany(moves.slice(0, MAX_STORED_MOVES).map(function (m, i) {
@@ -236,9 +342,9 @@ function server_recordGame_(payload) {
     recomputeLeaderboard_();
 
     var ratings = {};
-    registered.forEach(function (pl) { ratings[pl.playerId] = { before: userRows[pl.playerId].rating, after: ratingAfter[pl.playerId] }; });
-    // after recompute the rating field of the cached rows is stale only for 'before'; fix it for the response
-    registered.forEach(function (pl) { ratings[pl.playerId].before = playerRowsOut.filter(function (r) { return r.playerId === pl.playerId; })[0].ratingBefore; });
+    registered.forEach(function (pl) {
+      ratings[pl.playerId] = { before: playerRowsOut.filter(function (r) { return r.playerId === pl.playerId; })[0].ratingBefore, after: ratingAfter[pl.playerId] };
+    });
     return { gameId: gameId, ratings: ratings, achievements: achievementsOut };
   });
 }
@@ -253,7 +359,7 @@ function safeIso_(v, fallback) {
 function games_reportPractice_(payload, ctx) {
   var p = payload || {};
   var mode = reqOneOf_(p.mode, 'mode', ['local', 'ai']);
-  if (!Array.isArray(p.players) || p.players.length < 2 || p.players.length > 4) throw new ApiError('VALIDATION', 'players must have 2-4 entries', 400);
+  if (!Array.isArray(p.players) || p.players.length < 2 || p.players.length > APP.MAX_PLAYERS) throw new ApiError('VALIDATION', 'players must have 2-' + APP.MAX_PLAYERS + ' entries', 400);
   var n = p.players.length;
   var mySeat = optInt_(p.mySeat, 'mySeat', 0, n - 1, 0);
   if (p.players[mySeat] && p.players[mySeat].isAI) throw new ApiError('VALIDATION', 'mySeat must be a human player', 400);
@@ -261,7 +367,7 @@ function games_reportPractice_(payload, ctx) {
 
   var moves = validateMoves_(p.moves, n);
   if (moves.length < 4) throw new ApiError('VALIDATION', 'Game is too short to record', 422);
-  var replay = replayMoves_(moves, n);
+  var replay = replayMoves_(moves, n, { mode: 'individual', teamOf: [], teamWin: 'first' });
   if (replay.winnerSeat < 0) throw new ApiError('REPLAY_INVALID', 'Practice game was not completed', 422);
 
   var won = replay.winnerSeat === mySeat;
@@ -305,9 +411,10 @@ function gameView_(g, players) {
   return {
     id: g.gameId, roomCode: g.roomCode, mode: g.mode, status: g.status, endedAt: g.endedAt, turnCount: g.turnCount,
     winnerId: g.winnerPlayerId, forfeited: g.forfeited === '1',
+    gameMode: g.gameMode || 'individual', teamWin: g.teamWin || '', winnerTeam: g.winnerTeam === '' || g.winnerTeam === undefined ? null : Number(g.winnerTeam),
     players: players.map(function (pl) {
       return {
-        userId: pl.playerId || null, name: pl.name, color: pl.color, seat: pl.seat, finalPosition: pl.finalPosition,
+        userId: pl.playerId || null, name: pl.name, color: pl.color, seat: pl.seat, team: pl.team === '' || pl.team === undefined ? null : Number(pl.team), finalPosition: pl.finalPosition,
         placement: pl.placement, ratingBefore: pl.ratingBefore || null, ratingAfter: pl.ratingAfter || null
       };
     }).sort(function (a, b) { return a.placement - b.placement; })

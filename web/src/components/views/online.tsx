@@ -14,15 +14,16 @@ import { UserAvatar } from "@/components/ui/user-avatar";
 import { useT } from "@/lib/i18n";
 import { sound } from "@/lib/sound";
 import { TOKEN_COLORS } from "@/components/board/board";
+import { CreateRoomForm, InvitePanel, LobbyOverviewPanel, RoomSettingsPanel, TeamRoster } from "@/components/views/room-lobby-parts";
+import { teamStyle } from "@/lib/teams";
 import { BoardThemeStrip } from "@/components/board/board-strip";
-import type { TokenColor } from "@sapludu/engine/types";
+import { TOKEN_COLOR_LIST } from "@sapludu/engine/types";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Loader2, Copy, Check, LogOut, Play, Plus, KeyRound, Zap, UserPlus, WifiOff } from "lucide-react";
+import { Loader2, Copy, Check, LogOut, Play, Plus, KeyRound, Zap, WifiOff } from "lucide-react";
 import { toast } from "sonner";
 
-const COLOR_ORDER: TokenColor[] = ["red", "green", "yellow", "purple"];
+const COLOR_ORDER = TOKEN_COLOR_LIST;
 
 function Lobby({ room, mySessionId }: { room: RoomState; mySessionId: string | null }) {
   const t = useT();
@@ -35,13 +36,13 @@ function Lobby({ room, mySessionId }: { room: RoomState; mySessionId: string | n
   const me = room.players.find((p) => p.sessionId === mySessionId);
   const isHost = me?.isHost ?? false;
   const allReady = room.players.every((p) => p.ready || p.isHost);
-  const invite = useOnlineStore((s) => s.invite);
-  const [friends, setFriends] = useState<{ id: string; displayName: string; picture: string; avatar: string }[]>([]);
-  const [invited, setInvited] = useState<Record<string, boolean>>({});
+  const lobby = useOnlineStore((s) => s.lobby);
+  const subscribeLobby = useOnlineStore((s) => s.subscribeLobby);
+  const unsubscribeLobby = useOnlineStore((s) => s.unsubscribeLobby);
   useEffect(() => {
-    if (!isHost) return;
-    api<{ friends: typeof friends }>("friends.list", {}, { retry: true }).then((d) => setFriends(d.friends)).catch(() => {});
-  }, [isHost]);
+    subscribeLobby(); // the list of players who can be invited
+    return () => unsubscribeLobby();
+  }, [subscribeLobby, unsubscribeLobby]);
   const takenColors = room.players.filter((p) => p.sessionId !== mySessionId).map((p) => p.color);
 
   async function copyCode() {
@@ -57,7 +58,7 @@ function Lobby({ room, mySessionId }: { room: RoomState; mySessionId: string | n
   }
 
   return (
-    <div className="mx-auto max-w-lg space-y-4">
+    <div className="mx-auto max-w-lg space-y-4 sm:max-w-2xl">
       <div className="rounded-3xl border border-emerald-200 bg-gradient-to-br from-emerald-600 to-teal-700 p-6 text-center text-white shadow-xl">
         <p className="text-sm font-semibold text-emerald-100">{t("online.shareCode")}</p>
         <button
@@ -69,13 +70,30 @@ function Lobby({ room, mySessionId }: { room: RoomState; mySessionId: string | n
           {copied ? <Check className="h-5 w-5" /> : <Copy className="h-5 w-5 opacity-70" />}
         </button>
         <p className="mt-3 flex items-center justify-center gap-1.5 text-sm text-emerald-100">
-          <Loader2 className="h-4 w-4 animate-spin" /> {t("online.waiting")} ({room.players.length}/
-          {room.maxPlayers})
+          <Loader2 className="h-4 w-4 animate-spin" /> {t("online.waiting")} (
+          <span data-testid="player-count">
+            {room.players.length}/{room.maxPlayers}
+          </span>
+          )
+        </p>
+        <p className="mt-1 text-xs font-semibold text-emerald-100/90">
+          {room.mode === "team"
+            ? `${room.teamCount} ${t("online.teamsOf")} · ${t(room.teamWin === "all" ? "online.win.all" : "online.win.first")}`
+            : t("online.mode.individual")}{" "}
+          · {t(room.visibility === "public" ? "online.public" : "online.private")}
         </p>
       </div>
 
+      <RoomSettingsPanel room={room} isHost={isHost} />
+
       <div className="space-y-2 rounded-3xl border border-gray-200 bg-white p-5 shadow-lg">
-        <p className="text-sm font-bold text-gray-700">{t("common.players")}</p>
+        <p className="text-sm font-bold text-gray-700">
+          {t("common.players")} ({room.players.length}/{room.maxPlayers})
+        </p>
+        {room.mode === "team" ? (
+          <TeamRoster room={room} mySessionId={mySessionId} />
+        ) : (
+          <>
         {room.players.map((p) => (
           <div
             key={p.sessionId}
@@ -115,6 +133,9 @@ function Lobby({ room, mySessionId }: { room: RoomState; mySessionId: string | n
           </div>
         ))}
 
+          </>
+        )}
+
         {/* color picker */}
         <div className="pt-2">
           <p className="mb-1.5 text-xs font-bold uppercase tracking-wide text-gray-400">
@@ -144,36 +165,7 @@ function Lobby({ room, mySessionId }: { room: RoomState; mySessionId: string | n
           </div>
         </div>
 
-        {isHost && room.players.length < room.maxPlayers && (
-          <div className="border-t border-gray-100 pt-3">
-            <p className="mb-1.5 flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-gray-400">
-              <UserPlus className="h-3.5 w-3.5" /> {t("online.inviteFriends")}
-            </p>
-            {friends.length === 0 ? (
-              <p className="text-xs text-gray-400">{t("online.noFriends")}</p>
-            ) : (
-              <div className="flex flex-wrap gap-2">
-                {friends
-                  .filter((f) => !room.players.some((p) => p.userId === f.id))
-                  .map((f) => (
-                    <button
-                      key={f.id}
-                      disabled={invited[f.id]}
-                      onClick={() => {
-                        sound.play("click");
-                        invite(f.id);
-                        setInvited((m) => ({ ...m, [f.id]: true }));
-                      }}
-                      className="flex items-center gap-1.5 rounded-full border border-gray-200 bg-white py-1 pl-1 pr-3 text-xs font-bold text-gray-700 shadow-sm transition hover:bg-emerald-50 disabled:opacity-50"
-                    >
-                      <UserAvatar name={f.displayName} picture={f.picture} avatar={f.avatar} className="h-6 w-6" textClass="text-[10px]" />
-                      {invited[f.id] ? "✓" : "+"} {f.displayName}
-                    </button>
-                  ))}
-              </div>
-            )}
-          </div>
-        )}
+        <InvitePanel room={room} mySessionId={mySessionId} lobby={lobby} />
 
         {/* board theme — visual only, each client renders its own look */}
         <div className="border-t border-gray-100 pt-3">
@@ -203,7 +195,7 @@ function Lobby({ room, mySessionId }: { room: RoomState; mySessionId: string | n
           {isHost && (
             <Button
               className="flex-1 bg-amber-400 font-black text-amber-950 hover:bg-amber-300"
-              disabled={!allReady || room.players.length < 2}
+              disabled={!allReady || room.players.length < 2 || !!room.startIssue}
               onClick={() => {
                 sound.play("win");
                 startGame();
@@ -213,6 +205,11 @@ function Lobby({ room, mySessionId }: { room: RoomState; mySessionId: string | n
             </Button>
           )}
         </div>
+        {isHost && room.startIssue && (
+          <p className="rounded-lg bg-red-50 px-3 py-2 text-center text-xs font-semibold text-red-700" data-testid="start-issue" role="status">
+            {t("online.cannotStart")}: {room.startIssue.message}
+          </p>
+        )}
         {isHost && room.players.length >= 2 && !allReady && (
           <p className="text-center text-xs text-gray-400">{t("online.err.needReady")}</p>
         )}
@@ -232,7 +229,6 @@ export function OnlineView() {
   const error = useOnlineStore((s) => s.error);
   const clearError = useOnlineStore((s) => s.clearError);
   const connect = useOnlineStore((s) => s.connect);
-  const createRoom = useOnlineStore((s) => s.createRoom);
   const joinRoom = useOnlineStore((s) => s.joinRoom);
   const quickMatch = useOnlineStore((s) => s.quickMatch);
   const cancelSearch = useOnlineStore((s) => s.cancelSearch);
@@ -240,7 +236,13 @@ export function OnlineView() {
   const user = useAuthStore((s) => s.user);
   const authProblem = useOnlineStore((s) => s.authProblem);
   const [code, setCode] = useState("");
-  const [maxPlayers, setMaxPlayers] = useState(4);
+  const lobby = useOnlineStore((s) => s.lobby);
+  const subscribeLobby = useOnlineStore((s) => s.subscribeLobby);
+  const unsubscribeLobby = useOnlineStore((s) => s.unsubscribeLobby);
+  useEffect(() => {
+    subscribeLobby(); // live public rooms + who is online (sent once the session is verified, and again after reconnects)
+    return () => unsubscribeLobby();
+  }, [subscribeLobby, unsubscribeLobby]);
 
   // auto-connect when entering the online view (signed-in players only)
   useEffect(() => {
@@ -295,7 +297,7 @@ export function OnlineView() {
   }
 
   return (
-    <div className="mx-auto max-w-lg space-y-4 py-2">
+    <div className="mx-auto max-w-lg space-y-4 py-2 sm:max-w-2xl">
       <div className="flex items-center justify-center gap-2 text-xs font-bold" role="status">
         <span
           className={`h-2.5 w-2.5 rounded-full ${connected ? "bg-emerald-500" : "bg-red-400 animate-pulse"}`}
@@ -336,33 +338,7 @@ export function OnlineView() {
                 </span>
                 <h2 className="font-black text-gray-900">{t("online.create")}</h2>
               </div>
-              <Label className="mb-1.5 block text-xs font-bold uppercase tracking-wide text-gray-400">
-                {t("online.maxPlayers")}
-              </Label>
-              <div className="mb-3 grid grid-cols-3 gap-2">
-                {[2, 3, 4].map((n) => (
-                  <button
-                    key={n}
-                    onClick={() => setMaxPlayers(n)}
-                    className={`rounded-xl border-2 py-2 text-lg font-black transition ${
-                      maxPlayers === n
-                        ? "border-amber-500 bg-amber-50 text-amber-700"
-                        : "border-gray-200 text-gray-500 hover:border-gray-300"
-                    }`}
-                  >
-                    {n}
-                  </button>
-                ))}
-              </div>
-              <Button
-                className="h-11 w-full bg-emerald-600 font-bold hover:bg-emerald-700"
-                onClick={() => {
-                  sound.play("click");
-                  createRoom(maxPlayers);
-                }}
-              >
-                {t("online.createBtn")}
-              </Button>
+              <CreateRoomForm />
             </div>
 
             {/* join */}
@@ -402,6 +378,14 @@ export function OnlineView() {
             >
               <Zap className="mr-2 h-5 w-5" /> {t("online.quickBtn")}
             </Button>
+
+            <LobbyOverviewPanel
+              lobby={lobby}
+              onJoin={(c) => {
+                sound.play("click");
+                joinRoom(c);
+              }}
+            />
           </motion.div>
         )}
       </AnimatePresence>

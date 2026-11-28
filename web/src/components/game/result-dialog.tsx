@@ -8,14 +8,18 @@ import { useT } from "@/lib/i18n";
 import { Confetti } from "@/components/game/confetti";
 import { TOKEN_COLORS } from "@/components/board/board";
 import type { TokenColor } from "@sapludu/engine/types";
+import { teamStyle } from "@/lib/teams";
 
-export type BannerKind = "ladder" | "snake" | "six" | "overshoot" | null;
+export type BannerKind = "ladder" | "snake" | "six" | "overshoot" | "enter" | "blocked" | "tripleSix" | null;
 
-const BANNER_STYLE: Record<Exclude<BannerKind, null>, { icon: string; cls: string; key: "game.ladder" | "game.snake" | "game.six" | "game.overshoot" }> = {
+const BANNER_STYLE: Record<Exclude<BannerKind, null>, { icon: string; cls: string; key: "game.ladder" | "game.snake" | "game.six" | "game.overshoot" | "game.enter" | "game.blocked" | "game.tripleSix" }> = {
   ladder: { icon: "🪜", cls: "bg-emerald-500 text-white", key: "game.ladder" },
   snake: { icon: "🐍", cls: "bg-red-500 text-white", key: "game.snake" },
   six: { icon: "🎲", cls: "bg-amber-500 text-white", key: "game.six" },
   overshoot: { icon: "💨", cls: "bg-gray-700 text-white", key: "game.overshoot" },
+  enter: { icon: "🚪", cls: "bg-sky-500 text-white", key: "game.enter" },
+  blocked: { icon: "1️⃣", cls: "bg-gray-600 text-white", key: "game.blocked" },
+  tripleSix: { icon: "🚫", cls: "bg-red-600 text-white", key: "game.tripleSix" },
 };
 
 export function TurnBanner({ kind }: { kind: BannerKind }) {
@@ -49,6 +53,14 @@ export interface ResultPlayer {
   isAI: boolean;
   ratingAfter?: number | null;
   ratingBefore?: number | null;
+  team?: number | null;
+  finished?: boolean;
+}
+
+/** Team match outcome shown on the result screen. */
+export interface TeamResult {
+  winnerTeam: number;
+  teams: { team: number; score: number; progress: number; finished: number; won: boolean; members: { name: string; color: TokenColor; position: number; finished: boolean }[] }[];
 }
 
 export function ResultDialog({
@@ -61,6 +73,7 @@ export function ResultDialog({
   onPlayAgain,
   onMenu,
   showPlayAgain,
+  teamResult,
 }: {
   open: boolean;
   winnerName: string;
@@ -71,6 +84,7 @@ export function ResultDialog({
   onPlayAgain: () => void;
   onMenu: () => void;
   showPlayAgain: boolean;
+  teamResult?: TeamResult | null;
 }) {
   const t = useT();
   const c = TOKEN_COLORS[winnerColor];
@@ -106,12 +120,21 @@ export function ResultDialog({
               <h2 className="mb-1 text-2xl font-black text-gray-900">
                 {youWon === null ? t("result.title") : youWon ? t("result.youWon") : t("result.youLost")}
               </h2>
-              <p className="mb-4 text-gray-600">
-                <span className="font-bold" style={{ color: c.dark }}>
-                  {winnerName}
-                </span>{" "}
-                {t("result.winnerIs")}
-              </p>
+              {teamResult ? (
+                <p className="mb-4 text-gray-600" data-testid="team-winner">
+                  <span className="font-black" style={{ color: teamStyle(teamResult.winnerTeam)?.color }}>
+                    {t("team.name")} {teamStyle(teamResult.winnerTeam)?.letter}
+                  </span>{" "}
+                  {t("team.wins")}
+                </p>
+              ) : (
+                <p className="mb-4 text-gray-600">
+                  <span className="font-bold" style={{ color: c.dark }}>
+                    {winnerName}
+                  </span>{" "}
+                  {t("result.winnerIs")}
+                </p>
+              )}
 
               {typeof ratingDelta === "number" && ratingDelta !== 0 && (
                 <p className="mb-3 inline-flex items-center gap-1 rounded-full bg-amber-100 px-3 py-1 text-sm font-bold text-amber-700">
@@ -119,9 +142,34 @@ export function ResultDialog({
                 </p>
               )}
 
+              {teamResult && (
+                <div className="mb-4 space-y-1.5 text-left" data-testid="team-results">
+                  <p className="text-xs font-bold uppercase tracking-wide text-gray-400">{t("result.finalScores")}</p>
+                  {teamResult.teams.map((tm) => {
+                    const ts = teamStyle(tm.team)!;
+                    return (
+                      <div key={tm.team} className="rounded-xl border-2 px-3 py-2" style={{ borderColor: tm.won ? ts.color : "#e5e7eb", background: tm.won ? ts.soft : "#fff" }}>
+                        <p className="flex items-center justify-between text-sm font-black" style={{ color: ts.text }}>
+                          <span>
+                            {tm.won ? "🏆 " : ""}
+                            {t("team.name")} {ts.letter}
+                          </span>
+                          <span>
+                            {t("team.score")} {tm.score} · {tm.progress}%
+                          </span>
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-gray-500">
+                          {tm.members.map((m) => `${m.name} (${m.finished ? "🏆" : m.position < 1 ? "⌂" : m.position})`).join(" · ")}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
               <div className="mb-5 space-y-1.5 text-left">
                 <p className="text-xs font-bold uppercase tracking-wide text-gray-400">
-                  {t("result.placements")}
+                  {teamResult ? t("result.playerStats") : t("result.placements")}
                 </p>
                 {[...results]
                   .sort((a, b) => a.placement - b.placement)
@@ -139,10 +187,15 @@ export function ResultDialog({
                           aria-hidden
                         />
                         <span className="min-w-0 flex-1 truncate font-semibold text-gray-800">
+                          {teamStyle(r.team) && (
+                            <span className="mr-1 inline-grid h-4 w-4 place-items-center rounded-full align-middle text-[9px] font-black text-white" style={{ background: teamStyle(r.team)!.color }}>
+                              {teamStyle(r.team)!.letter}
+                            </span>
+                          )}
                           {r.name}
                         </span>
                         <span className="text-xs text-gray-500">
-                          {t("game.position")} {r.position}
+                          {r.position < 1 ? t("game.outside") : `${t("game.position")} ${r.position}`}
                         </span>
                       </div>
                     );

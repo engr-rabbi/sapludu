@@ -83,3 +83,14 @@ then tokens. The animation engine in `online-store` plays the *server-confirmed*
 the final server state always wins (`game:state_sync`).
 Service worker (`web/public/sw.js`): network-first pages with offline fallback, cache-first hashed assets, stale-while-revalidate icons,
 never intercepts cross-origin requests (Google, Apps Script, sockets).
+
+## Rules, teams and room protocol (v1.1)
+* **Engine** (`packages/engine`): `applyRoll` implements the traditional rules and team logic; the server, the browser and (as a port) Apps Script all use it. Apps Script's
+  `replayMoves_` re-checks every saved game, and a test proves it agrees with the engine on 1,100 random games.
+* **Rooms** (server): `mode` individual/team, `teamCount`, `teamWin`, `visibility`, `maxPlayers` (2–6). Events: `room:create|join|config|team|assign|balance|ready|color|leave`,
+  `lobby:subscribe|unsubscribe` (→ `lobby:overview`: public rooms + online players, names/pictures only), `invite:send` (optionally with a team), `game:start|forfeit|resync`, `dice:roll {rollId}`.
+  `room:state` carries `startIssue` so the UI shows exactly why a match cannot start. At start the room order is rewritten to the engine's turn order (teams alternate).
+* **Game events**: `dice:result` (moveNo, rollId, kind, sixStreak) · `player:moved` (also kind `enter`) · `roll:blocked` · `roll:cancelled` · `player:finished` · `turn:changed`
+  (reasons: extra-turn, no-six, blocked, three-sixes, overshoot) · `game:completed` (results, winnerTeam, team standings).
+* **Idempotency**: a repeated `rollId` is acknowledged with `roll:duplicate` and ignored; move numbers (`moveNo`) are gap-free and monotonic, so clients can detect a missed or repeated update.
+* **Communication**: none by design — there is no event or UI through which players can send each other free-form content; invitations carry only a room code and a team index.

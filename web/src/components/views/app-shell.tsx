@@ -319,11 +319,12 @@ function InviteWatcher() {
   const seen = useRef(new Set<string>());
   useEffect(() => {
     for (const inv of invites) {
-      if (seen.current.has(inv.inviteId)) continue;
-      seen.current.add(inv.inviteId);
+      const key = inv.inviteId ?? `live-${inv.roomCode}`;
+      if (seen.current.has(key)) continue;
+      seen.current.add(key);
       toast(`${inv.from.displayName} ${t("online.invitedYou")}`, {
         duration: 15000,
-        action: { label: t("online.accept"), onClick: () => void respond(inv.inviteId, inv.roomCode, true) },
+        action: { label: t("online.accept"), onClick: () => void respond(inv.inviteId, inv.roomCode, true, inv.team) },
         cancel: { label: t("online.decline"), onClick: () => void respond(inv.inviteId, inv.roomCode, false) },
       });
     }

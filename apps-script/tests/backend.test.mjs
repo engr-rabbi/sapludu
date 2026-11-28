@@ -424,8 +424,10 @@ test('recordGame replays the moves: forged winners, positions and dice are rejec
     assert.equal(r.error.code, code);
   };
   reject((p) => { p.winnerSeat = 1 - g.winnerSeat; p.players.forEach((x) => { x.placement = x.placement === 1 ? 2 : 1; }); }, 'REPLAY_INVALID');
-  reject((p) => { p.players[0].finalPosition = 100; }, 'REPLAY_INVALID');
-  reject((p) => { p.moves[5].dice = (p.moves[5].dice % 6) + 1; }, 'REPLAY_INVALID');
+  reject((p) => { p.players[0].finalPosition = (g.positions[0] + 7) % 101; }, 'REPLAY_INVALID');
+  // change the dice of a move whose outcome depends on it (an 'enter' or a normal step, not a 'blocked' roll)
+  const meaningful = g.moves.findIndex((m) => m.kind === 'normal' || m.kind === 'enter');
+  reject((p) => { p.moves[meaningful].dice = p.moves[meaningful].dice === 1 ? 2 : 1; }, 'REPLAY_INVALID');
   reject((p) => { p.moves[2].seat = 1 - p.moves[2].seat; }, 'REPLAY_INVALID');
   reject((p) => { p.moves = p.moves.slice(0, 3); }, 'REPLAY_INVALID');
   reject((p) => { p.players[1].color = p.players[0].color; }, 'VALIDATION');
@@ -630,4 +632,211 @@ test('leaderboard ties and ranking use only active, non-admin players with games
   const lb = env.ok('leaderboard.get', {});
   assert.ok(lb.entries.every((e) => e.id !== winner.user.id), 'suspended players leave the board');
   assert.ok(lb.entries.every((e) => e.id !== admin.user.id));
+});
+
+
+// ═════════════════════ traditional rules + teams (6 players) ═════════════════════
+
+const replayErr = (env, moves, n, cfg) => {
+  try { env.ctx.replayMoves_(moves, n, cfg); return null; } catch (e) { return e.code; }
+};
+const IND = { mode: 'individual', teamOf: [], teamWin: 'first' };
+const mv = (seat, dice, fromPos, toPos, kind) => ({ seat, dice, fromPos, toPos, kind });
+
+test('replay enforces the entry rule: only a 1 enters, everything else is blocked', () => {
+  const env = fresh();
+  assert.equal(replayErr(env, [mv(0, 1, 0, 1, 'enter')], 2, IND), null);
+  assert.equal(replayErr(env, [mv(0, 3, 0, 3, 'normal')], 2, IND), 'REPLAY_INVALID', 'cannot move from outside with a 3');
+  assert.equal(replayErr(env, [mv(0, 2, 0, 1, 'enter')], 2, IND), 'REPLAY_INVALID', 'cannot enter with a 2');
+  assert.equal(replayErr(env, [mv(0, 2, 0, 0, 'blocked')], 2, IND), null);
+  assert.equal(replayErr(env, [mv(0, 1, 0, 0, 'blocked')], 2, IND), 'REPLAY_INVALID', 'a 1 is never blocked');
+  assert.equal(replayErr(env, [mv(0, 6, 0, 0, 'blocked'), mv(1, 6, 0, 0, 'blocked')], 2, IND), null, 'a six outside gives no extra turn');
+  assert.equal(replayErr(env, [mv(0, 6, 0, 0, 'blocked'), mv(0, 1, 0, 1, 'enter')], 2, IND), 'REPLAY_INVALID', 'same player cannot roll again after a blocked six');
+});
+
+test('replay enforces the extra-turn rule: a six after a valid move repeats the turn', () => {
+  const env = fresh();
+  const ok = [mv(0, 1, 0, 1, 'enter'), mv(1, 4, 0, 0, 'blocked'), mv(0, 6, 1, 7, 'normal'), mv(0, 2, 7, 9, 'normal'), mv(1, 1, 0, 1, 'enter')];
+  assert.equal(replayErr(env, ok, 2, IND), null);
+  const noExtra = [mv(0, 1, 0, 1, 'enter'), mv(1, 4, 0, 0, 'blocked'), mv(0, 6, 1, 7, 'normal'), mv(1, 1, 0, 1, 'enter')];
+  assert.equal(replayErr(env, noExtra, 2, IND), 'REPLAY_INVALID', 'player 1 cannot go before the extra roll');
+  const overshoot = [mv(0, 1, 0, 1, 'enter')];
+  assert.equal(replayErr(env, overshoot, 2, IND), null);
+});
+
+test('replay enforces the three-sixes rule: the third six is cancelled, the token does not move, turn passes', () => {
+  const env = fresh();
+  const base = [mv(0, 1, 0, 1, 'enter'), mv(1, 2, 0, 0, 'blocked'), mv(0, 6, 1, 7, 'normal'), mv(0, 6, 7, 13, 'ladder' === 'x' ? 'ladder' : 'ladder')];
+  // 7 + 6 = 13 is a ladder to 46 on the default board
+  const seq = [mv(0, 1, 0, 1, 'enter'), mv(1, 2, 0, 0, 'blocked'), mv(0, 6, 1, 7, 'normal'), mv(0, 6, 7, 46, 'ladder'), mv(0, 6, 46, 46, 'cancelled'), mv(1, 1, 0, 1, 'enter')];
+  assert.equal(replayErr(env, seq, 2, IND), null);
+  const moved = seq.slice(0, 4).concat([mv(0, 6, 46, 52, 'normal')]);
+  assert.equal(replayErr(env, moved, 2, IND), 'REPLAY_INVALID', 'third six must not move the token');
+  const noPass = seq.slice(0, 5).concat([mv(0, 3, 46, 49, 'normal')]);
+  assert.equal(replayErr(env, noPass, 2, IND), 'REPLAY_INVALID', 'the turn must pass after a cancelled six');
+  const early = [mv(0, 1, 0, 1, 'enter'), mv(1, 2, 0, 0, 'blocked'), mv(0, 6, 1, 7, 'normal'), mv(0, 6, 7, 46, 'ladder'), mv(0, 5, 46, 51, 'normal')];
+  assert.equal(replayErr(env, early, 2, IND), null);
+  const second = [mv(0, 1, 0, 1, 'enter'), mv(1, 2, 0, 0, 'blocked'), mv(0, 6, 1, 7, 'normal'), mv(0, 6, 7, 7, 'cancelled')];
+  assert.equal(replayErr(env, second, 2, IND), 'REPLAY_INVALID', 'a SECOND six is not cancelled');
+  void base;
+});
+
+test('replay counter resets: 6,6,3 then later 6,6 is fine', () => {
+  const env = fresh();
+  const seq = [mv(0, 1, 0, 1, 'enter'), mv(1, 1, 0, 1, 'enter'),
+    mv(0, 6, 1, 7, 'normal'), mv(0, 6, 7, 46, 'ladder'), mv(0, 3, 46, 49, 'normal'),
+    mv(1, 2, 1, 3, 'normal'), mv(0, 6, 49, 55, 'normal'), mv(0, 6, 55, 61, 'normal')];
+  assert.equal(replayErr(env, seq, 2, IND), null);
+});
+
+const CONFIGS = [
+  ['individual 2', 2, null], ['individual 3', 3, null], ['individual 4', 4, null], ['individual 5', 5, null], ['individual 6', 6, null],
+  ['2 teams of 2 / first', 4, { teams: 2, win: 'first' }], ['2 teams of 2 / all', 4, { teams: 2, win: 'all' }],
+  ['2 teams of 3 / first', 6, { teams: 2, win: 'first' }], ['2 teams of 3 / all', 6, { teams: 2, win: 'all' }],
+  ['3 teams of 2 / first', 6, { teams: 3, win: 'first' }], ['3 teams of 2 / all', 6, { teams: 3, win: 'all' }],
+];
+test('Apps Script replay agrees with the TypeScript engine on 1,100 random complete games (11 configurations)', () => {
+  const env = fresh();
+  let games = 0;
+  for (const [name, n, team] of CONFIGS) {
+    for (let seed = 1; seed <= 100; seed++) {
+      const g = playGame({ players: n, seed: seed * 104729, team });
+      assert.equal(g.state.status, 'completed', name);
+      const r = env.ctx.replayMoves_(g.moves, n, { mode: g.mode, teamOf: g.teamOf, teamWin: g.teamWin });
+      assert.equal(r.winnerSeat, g.winnerSeat, `${name} seed ${seed}: winner`);
+      assert.equal(r.winnerTeam, g.winnerTeam, `${name} seed ${seed}: winning team`);
+      assert.deepEqual([...r.positions], g.positions, `${name} seed ${seed}: positions`);
+      games++;
+    }
+  }
+  assert.equal(games, 1100);
+});
+
+function registerMany(env, names) { return names.map((n) => login(env, n)); }
+
+test('team match 2 teams of 3: recorded with team Elo, per-member stats, team columns', () => {
+  const env = fresh();
+  const users = registerMany(env, ['a1', 'b1', 'c1', 'd1', 'e1', 'f1']);
+  const g = playGame({ players: 6, seed: 5, team: { teams: 2, win: 'first' } });
+  const ids = users.map((u) => u.user.id);
+  const res = env.ok('server.recordGame', recordPayload(g, ids), server);
+  const winners = g.positions.map((_, i) => i).filter((i) => g.teamOf[i] === g.winnerTeam);
+  assert.equal(winners.length, 3);
+  for (let seat = 0; seat < 6; seat++) {
+    const r = res.ratings[ids[seat]];
+    assert.equal(r.after, winners.includes(seat) ? 1016 : 984, `seat ${seat} (team ${g.teamOf[seat]})`);
+    const me = env.ok('auth.me', {}, as(users[seat].token)).user;
+    assert.equal(me.wins, winners.includes(seat) ? 1 : 0);
+    assert.equal(me.gamesPlayed, 1);
+  }
+  const gr = env.sheets.get('Games').data;
+  const head = gr[0], row = gr[1];
+  assert.equal(row[head.indexOf('gameMode')], 'team');
+  assert.equal(row[head.indexOf('teamCount')], 2);
+  assert.equal(row[head.indexOf('winnerTeam')], String(g.winnerTeam));
+  const gp = env.sheets.get('GamePlayers').data;
+  assert.equal(gp.length, 7);
+  assert.ok(gp.slice(1).every((r) => r[gp[0].indexOf('team')] !== ''));
+  const hist = env.ok('games.history', {}, as(users[0].token)).games[0];
+  assert.equal(hist.gameMode, 'team');
+  assert.equal(hist.players.length, 6);
+  assert.ok(hist.players.every((p) => p.team === 0 || p.team === 1));
+  assert.equal(hist.winnerTeam, g.winnerTeam);
+});
+
+test('team match 3 teams of 2 and 2 teams of 2 are recorded; team Elo uses team averages', () => {
+  const env = fresh();
+  const users = registerMany(env, ['a2', 'b2', 'c2', 'd2', 'e2', 'f2']);
+  const ids = users.map((u) => u.user.id);
+  const g3 = playGame({ players: 6, seed: 9, team: { teams: 3, win: 'all' } });
+  const r3 = env.ok('server.recordGame', recordPayload(g3, ids), server);
+  const w3 = ids.filter((_, i) => g3.teamOf[i] === g3.winnerTeam);
+  assert.equal(w3.length, 2);
+  w3.forEach((id) => assert.ok(r3.ratings[id].after > 1000));
+  ids.filter((id) => !w3.includes(id)).forEach((id) => assert.ok(r3.ratings[id].after < r3.ratings[id].before));
+  // winners' delta is identical for both teammates (team rating change)
+  assert.equal(r3.ratings[w3[0]].after - r3.ratings[w3[0]].before, r3.ratings[w3[1]].after - r3.ratings[w3[1]].before);
+
+  const g2 = playGame({ players: 4, seed: 11, team: { teams: 2, win: 'first' } });
+  const r2 = env.ok('server.recordGame', recordPayload(g2, ids.slice(0, 4)), server);
+  assert.equal(Object.keys(r2.ratings).length, 4);
+  assert.equal(env.sheets.get('Games').data.length, 3);
+});
+
+test('individual match with 6 players: winner vs average of five, each loser vs the winner', () => {
+  const env = fresh();
+  const users = registerMany(env, ['p1', 'p2', 'p3', 'p4', 'p5', 'p6']);
+  const g = playGame({ players: 6, seed: 3 });
+  const res = env.ok('server.recordGame', recordPayload(g, users.map((u) => u.user.id)), server);
+  const after = Object.values(res.ratings).map((r) => r.after).sort((x, y) => x - y);
+  assert.equal(after[5], 1016);
+  assert.deepEqual(after.slice(0, 5), [984, 984, 984, 984, 984]);
+});
+
+test('recordGame rejects invalid team layouts and inconsistent team data', () => {
+  const env = fresh();
+  const users = registerMany(env, ['t1', 't2', 't3', 't4', 't5', 't6']);
+  const ids = users.map((u) => u.user.id);
+  const g = playGame({ players: 6, seed: 5, team: { teams: 2, win: 'first' } });
+  const reject = (mutate, code, who = ids) => {
+    const p = recordPayload(g, who);
+    mutate(p);
+    const r = env.call('server.recordGame', p, server);
+    assert.equal(r.ok, false, JSON.stringify(r));
+    assert.equal(r.error.code, code, r.error.message);
+  };
+  reject((p) => { p.players[0].team = 1; p.players[1].team = 1; }, 'VALIDATION');            // 4 v 2
+  reject((p) => { p.teamCount = 3; }, 'VALIDATION');                                           // 2 teams of 3 declared as 3 teams
+  reject((p) => { delete p.players[2].team; }, 'VALIDATION');                                  // unassigned player
+  reject((p) => { p.winnerTeam = 1 - g.winnerTeam; }, 'REPLAY_INVALID');                       // wrong winning team
+  reject((p) => { p.teamWin = 'all'; p.winnerTeam = g.winnerTeam; }, 'REPLAY_INVALID');        // different win rule → replay disagrees
+  reject((p) => { p.players.forEach((x) => { x.placement = x.seat === p.winnerSeat ? 1 : 2; }); }, 'VALIDATION'); // only ONE member marked winner
+  reject((p) => { p.players[1].color = p.players[0].color; }, 'VALIDATION');
+  reject((p) => { p.players.push({ ...p.players[0], seat: 6, color: 'red' }); }, 'VALIDATION'); // 7 players
+  reject((p) => { p.mode = 'team'; p.players = p.players.slice(0, 5); p.moves = []; }, 'VALIDATION'); // 5-player team match
+  assert.equal(env.ok('auth.me', {}, as(users[0].token)).user.gamesPlayed, 0, 'nothing was recorded');
+  // the untouched payload is accepted
+  env.ok('server.recordGame', recordPayload(g, ids), server);
+});
+
+test('forfeited team match: team that quit loses, no Elo change, still stored', () => {
+  const env = fresh();
+  const users = registerMany(env, ['q1', 'q2', 'q3', 'q4']);
+  const ids = users.map((u) => u.user.id);
+  const g = playGame({ players: 4, seed: 2, team: { teams: 2, win: 'first' }, stopAfter: 30 });
+  assert.equal(g.winnerTeam, -1);
+  const payload = recordPayload({ ...g, winnerSeat: 1, winnerTeam: g.teamOf[1] }, ids, { forfeited: true });
+  payload.players.forEach((p) => { p.placement = p.team === g.teamOf[1] ? 1 : 2; });
+  const r = env.ok('server.recordGame', payload, server);
+  Object.values(r.ratings).forEach((x) => assert.equal(x.after, x.before));
+  assert.equal(env.ok('auth.me', {}, as(users[1].token)).user.wins, 1);
+  assert.equal(env.ok('auth.me', {}, as(users[0].token)).user.losses, g.teamOf[0] === g.teamOf[1] ? 0 : 1);
+});
+
+test('schema migration: an older database without the team columns is upgraded, data preserved', () => {
+  const env = fresh();
+  const gp = env.sheets.get('GamePlayers');
+  const games = env.sheets.get('Games');
+  gp.data[0] = gp.data[0].slice(0, 9);        // header of the previous version (no "team")
+  games.data[0] = games.data[0].slice(0, 11); // no gameMode/teamCount/teamWin/winnerTeam
+  gp.data.push(['G_old', 0, 'P1', 'Old', 'red', 100, 1, 1000, 1016]);
+  const report = env.ctx.setup();
+  assert.match(report.schema.GamePlayers, /migrated \(\+team\)/);
+  assert.match(report.schema.Games, /migrated/);
+  assert.equal(gp.data[0].at(-1), 'team');
+  assert.equal(gp.data[1][0], 'G_old', 'existing row untouched');
+  assert.equal(env.ctx.setup().schema.GamePlayers, 'ok', 'second run is a no-op');
+  // a genuinely wrong header is still flagged, not silently rewritten
+  env.sheets.get('Friends').data[0][1] = 'renamed';
+  assert.match(env.ctx.setup().schema.Friends, /HEADER MISMATCH/);
+});
+
+test('practice games follow the traditional rules too (blocked / enter / cancelled moves are accepted)', () => {
+  const env = fresh();
+  const { token } = login(env, 'prac');
+  const g = playGame({ players: 2, seed: 77 });
+  assert.ok(g.moves.some((m) => m.kind === 'blocked') && g.moves.some((m) => m.kind === 'enter'));
+  const players = [{ name: 'Prac', color: 'red', isAI: false }, { name: 'Computer', color: 'green', isAI: true }];
+  const r = env.ok('games.reportPractice', { mode: 'ai', players, moves: g.moves, mySeat: 0 }, as(token));
+  assert.equal(r.user.practiceGames, 1);
 });

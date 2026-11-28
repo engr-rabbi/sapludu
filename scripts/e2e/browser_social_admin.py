@@ -42,7 +42,7 @@ with sync_playwright() as p:
     # Hasan hosts a room, invites Gina → toast on Gina's screen → Join
     H.goto('http://127.0.0.1:3000/?view=online'); time.sleep(0.8)
     H.get_by_role('button', name='2', exact=True).click(); H.get_by_role('button', name='Create Private Room').click()
-    H.wait_for_selector('text=Invite friends', timeout=10000); time.sleep(0.8)
+    H.wait_for_selector('text=Invite players', timeout=10000); time.sleep(0.8)
     H.get_by_role('button', name=re.compile('Gina')).click()
     G.wait_for_selector('text=invited you to play', timeout=8000)
     G.screenshot(path='/tmp/sapludu-shots/41-invite-toast.png')

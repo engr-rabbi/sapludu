@@ -66,8 +66,9 @@ sapludu/
 - **Google sign-in** (Google Identity Services) — first sign-in auto-registers, later sign-ins log in; logout, logout-everywhere, profile editing, account deletion
 - **Server-verified identity**: the backend validates the ID token with Google; browser-supplied e-mails/ids are never trusted
 - **Google Sheets database** with automatic schema creation, locking, validation, idempotent writes
-- **Online multiplayer 2–4 players**: private rooms with 6-character codes, quick match, friend invitations, ready check, colours, reconnection, forfeit-on-timeout, winner announcement
-- **Server-authoritative game**: dice come from `crypto.randomInt` on the server; clients can't send results
+- **Online multiplayer 2–6 players** — individual or **team matches** (2×2, 2×3, 3×2): private/public rooms, room codes, quick match, invitations (to a team), team join / host assignment / auto-balance, ready check, reconnection, forfeit-on-timeout, team scoreboard and winner announcement. **No chat or messaging of any kind**
+- **Traditional rules**: roll a 1 to enter the board, a 6 = extra turn after a valid move, the third six in a row is cancelled ([docs/GAME_RULES.md](docs/GAME_RULES.md))
+- **Server-authoritative game**: dice come from `crypto.randomInt` on the server; clients can't send results; every roll request carries a unique id so repeats are ignored
 - **Profiles, history, achievements, Elo leaderboard** (all-time, daily, weekly, monthly, friends)
 - **Realistic animated snakes**, ladders, 10 board themes, step-by-step token movement, 3-D dice, EN/বাংলা
 - **Local pass-and-play and vs-computer** modes (work offline, no account needed)
@@ -201,11 +202,12 @@ Do these once after deploying; the automated suites cannot sign in to a real Goo
 2. **Returning user** — sign out and in again: no second row appears; `lastLogin` changes.
 3. **Profile** — Profile → change display name / avatar → reload → persisted (check **Users**).
 4. **Admin** — with an `ADMIN_EMAILS` account the avatar menu shows *Admin*. A non-admin who opens the admin URL/endpoints gets *Admin access required*.
-5. **Two-device multiplayer** — device A: *Play → Online → Create Private Room (2)*. Device B (other Google account, other network): enter the code → *Ready*. A presses *Start*. Both see identical dice and token moves.
+5. **Two-device multiplayer** — device A: *Play → Online → Create room (Individual, 2 players)*. Device B (other Google account, other network): enter the code → *Ready*. A presses *Start*. Both see identical dice and token moves.
 6. **Reconnect** — on B, toggle airplane mode for ~10 s mid-game, or close and reopen the tab: B returns to the same position; a 90 s absence forfeits.
 7. **Result persistence** — after the winner is shown, tabs **Games**, **GamePlayers**, **GameMoves**, **Leaderboard** fill and ratings change (+16 / −16 for two equal players).
-8. **Invites** — add each other in *Friends* (share the Player ID), host a room, tap *Invite*; the friend gets a toast with *Join*.
-9. **PWA** — see below.
+8. **Teams** — host: *Online → Teams → 2 teams of 2 → Public*; three other devices join from the *Public rooms* list; try *Join this team*, host assignment and *Auto-balance*, then start.
+9. **Invites** — add each other in *Friends* (share the Player ID), host a room, tap *Invite*; the friend gets a toast with *Join*.
+10. **PWA** — see below.
 
 ## 7. Install as an app (PWA)
 
@@ -279,7 +281,6 @@ on login, API, profile, invites and socket events; spreadsheet cells are protect
 No secret is in the repository — only the public OAuth client ID is shipped to browsers. Full analysis and known
 trade-offs (e.g. the session token lives in `localStorage`): [docs/SECURITY.md](docs/SECURITY.md).
 
-## 11. Existing game rules (preserved)
-Unchanged from the original project and exhaustively verified by `npm run test:engine`: 10×10 zig-zag board, exact roll
-needed to finish on 100, overshoot = stay, 7 ladders and 9 snakes, a roll of 6 grants another turn, 2–4 players. See
-[docs/GAME_RULES.md](docs/GAME_RULES.md). Choose and add a `LICENSE` before publishing the repository.
+## 11. Game rules
+Board, snakes and ladders are unchanged. Rules now follow the traditional house rules (roll 1 to enter, six = extra turn after a valid move, three sixes cancel) and
+online games support 2–6 players and teams. Verified by `npm run test:engine`; see [docs/GAME_RULES.md](docs/GAME_RULES.md). Choose and add a `LICENSE` before publishing the repository.

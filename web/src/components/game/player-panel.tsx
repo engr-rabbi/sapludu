@@ -5,6 +5,7 @@
 
 import { motion } from "framer-motion";
 import { TOKEN_COLORS } from "@/components/board/board";
+import { teamStyle } from "@/lib/teams";
 import type { GameState } from "@sapludu/engine/types";
 
 export interface PlayerPanelEntry {
@@ -15,6 +16,9 @@ export interface PlayerPanelEntry {
   isCurrent: boolean;
   connected?: boolean;
   aiLevel?: string;
+  /** team matches: team index */
+  team?: number | null;
+  finished?: boolean;
 }
 
 export function PlayerPanel({ players }: { players: PlayerPanelEntry[] }) {
@@ -42,6 +46,11 @@ export function PlayerPanel({ players }: { players: PlayerPanelEntry[] }) {
             />
             <div className="min-w-0 flex-1">
               <p className="truncate text-sm font-semibold text-gray-800">
+                {teamStyle(p.team) && (
+                  <span className="mr-1 inline-grid h-4 w-4 place-items-center rounded-full align-middle text-[9px] font-black text-white" style={{ background: teamStyle(p.team)!.color }} title={`Team ${teamStyle(p.team)!.letter}`}>
+                    {teamStyle(p.team)!.letter}
+                  </span>
+                )}
                 {p.name}
                 {p.isAI && (
                   <span className="ml-1 rounded bg-amber-100 px-1 py-0.5 text-[9px] font-bold uppercase text-amber-700">
@@ -55,8 +64,8 @@ export function PlayerPanel({ players }: { players: PlayerPanelEntry[] }) {
                 )}
               </p>
             </div>
-            <span className="shrink-0 rounded-md bg-gray-100 px-2 py-0.5 text-xs font-bold text-gray-700">
-              {p.position}
+            <span className={`shrink-0 rounded-md px-2 py-0.5 text-xs font-bold ${p.position < 1 ? "bg-amber-100 text-amber-800" : p.finished ? "bg-emerald-100 text-emerald-800" : "bg-gray-100 text-gray-700"}`}>
+              {p.position < 1 ? "⌂" : p.finished ? `🏆 ${p.position}` : p.position}
             </span>
           </motion.div>
         );

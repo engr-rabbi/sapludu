@@ -34,7 +34,7 @@ export interface GameConfig {
 export type GamePhase = "idle" | "awaiting-roll" | "rolling" | "moving" | "finished";
 
 export interface GameBanner {
-  kind: MoveKind | "six" | null;
+  kind: MoveKind | "six" | "tripleSix" | null;
 }
 
 interface LocalGameStore {
@@ -88,7 +88,32 @@ export const useGameStore = create<LocalGameStore>()((set, get) => {
 
     // 1) movement choreography — visual only; the authoritative state lands below
     const moveEv = events.find((e) => e.type === "move");
-    if (moveEv && moveEv.type === "move") {
+
+    // 0) traditional-rule outcomes that have no hop animation: the entry roll, a blocked roll, a cancelled third six
+    const blockedEv = events.find((e) => e.type === "blocked");
+    const tripleEv = events.find((e) => e.type === "tripleSix");
+    if (blockedEv) {
+      set({ phase: "moving", banner: { kind: "blocked" } });
+      sound.play("overshoot");
+      await sleep(animMs(ui.animation, 950));
+      set({ banner: { kind: null } });
+    } else if (tripleEv) {
+      set({ phase: "moving", banner: { kind: "tripleSix" } });
+      sound.play("snake");
+      if (ui.vibration) vibrate([80, 40, 80]);
+      await sleep(animMs(ui.animation, 1200));
+      set({ banner: { kind: null } });
+    } else if (moveEv && moveEv.type === "move" && moveEv.kind === "enter") {
+      set({ phase: "moving" });
+      setPos(moveEv.playerIndex, 1); // the pawn appears on square 1 (no hop, no drop)
+      sound.play("ladder");
+      set({ banner: { kind: "enter" } });
+      useBoardFxStore.getState().pulseSquare?.(1);
+      await sleep(animMs(ui.animation, 900));
+      set({ banner: { kind: null } });
+    }
+
+    if (moveEv && moveEv.type === "move" && moveEv.kind !== "enter") {
       const { playerIndex, kind, path } = moveEv;
       // ladder/snake: the last path element is the jump destination and is
       // rendered by the dedicated choreography below, not by a plain hop.

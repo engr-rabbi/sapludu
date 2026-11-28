@@ -27,8 +27,9 @@ var APP = {
   PAGE_SIZE: 20,
   LANGS: ['en', 'bn'],
   AVATARS: ['google', 'snake', 'ladder', 'dice', 'crown', 'rocket', 'fire', 'star', 'tiger', 'frog'],
-  COLORS: ['red', 'green', 'yellow', 'purple'],
-  MOVE_KINDS: ['normal', 'ladder', 'snake', 'overshoot']
+  COLORS: ['red', 'green', 'yellow', 'purple', 'blue', 'orange'],
+  MAX_PLAYERS: 6,
+  MOVE_KINDS: ['normal', 'ladder', 'snake', 'overshoot', 'enter', 'blocked', 'cancelled']
 };
 
 /** The one and only board (must match packages/engine/src/board.ts DEFAULT_BOARD). */
@@ -44,8 +45,8 @@ var SCHEMA = {
           'currentStreak', 'bestStreak', 'practiceGames', 'practiceWins', 'statusReason'],
   AuthSessions: ['sessionHash', 'playerId', 'createdAt', 'expiresAt', 'lastSeen', 'revoked', 'userAgent'],
   Games: ['gameId', 'roomCode', 'mode', 'status', 'createdAt', 'endedAt', 'winnerPlayerId', 'winnerName',
-          'turnCount', 'forfeited', 'playerCount'],
-  GamePlayers: ['gameId', 'seat', 'playerId', 'name', 'color', 'finalPosition', 'placement', 'ratingBefore', 'ratingAfter'],
+          'turnCount', 'forfeited', 'playerCount', 'gameMode', 'teamCount', 'teamWin', 'winnerTeam'],
+  GamePlayers: ['gameId', 'seat', 'playerId', 'name', 'color', 'finalPosition', 'placement', 'ratingBefore', 'ratingAfter', 'team'],
   GameMoves: ['gameId', 'moveNo', 'seat', 'dice', 'fromPos', 'toPos', 'kind'],
   Leaderboard: ['rank', 'playerId', 'displayName', 'picture', 'rating', 'gamesPlayed', 'wins', 'losses', 'winRate', 'updatedAt'],
   Invitations: ['inviteId', 'fromPlayerId', 'toPlayerId', 'roomCode', 'status', 'createdAt', 'expiresAt', 'respondedAt'],
@@ -60,7 +61,7 @@ var SCHEMA = {
 var NUMERIC_COLS = {
   totalGamesPlayed: 1, totalGamesWon: 1, totalGamesLost: 1, rating: 1, rank: 1, currentStreak: 1, bestStreak: 1,
   practiceGames: 1, practiceWins: 1, seat: 1, finalPosition: 1, placement: 1, ratingBefore: 1, ratingAfter: 1,
-  turnCount: 1, playerCount: 1, moveNo: 1, dice: 1, fromPos: 1, toPos: 1, gamesPlayed: 1, wins: 1, losses: 1, winRate: 1
+  turnCount: 1, playerCount: 1, teamCount: 1, moveNo: 1, dice: 1, fromPos: 1, toPos: 1, gamesPlayed: 1, wins: 1, losses: 1, winRate: 1
 };
 
 var ACHIEVEMENTS = [

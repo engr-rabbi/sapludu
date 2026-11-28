@@ -327,6 +327,8 @@ export function Board({ state }: { state: GameState }) {
 
         {/* tokens */}
         {state.players.map((p, i) => {
+          // a token that has not entered yet is outside the board (it lives in the token yard below the board)
+          if (p.position < 1) return null;
           const center = squareCenter(p.position);
           const stackIndex = (bySquare.get(p.position) ?? []).indexOf(i);
           const active = state.status === "active" && state.current === i;
@@ -340,6 +342,7 @@ export function Board({ state }: { state: GameState }) {
               position={p.position}
               stacked={stackIndex}
               active={active}
+              team={state.mode === "team" ? (p.team ?? null) : null}
             />
           );
         })}

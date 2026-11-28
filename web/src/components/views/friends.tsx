@@ -48,15 +48,18 @@ export function useInviteActions() {
   const dismiss = useOnlineStore((s) => s.dismissInvite);
   const t = useT();
   return useCallback(
-    async (inviteId: string, roomCode: string, accept: boolean) => {
-      try {
-        await api("invites.respond", { inviteId, accept });
-      } catch (e) {
-        toast.error((e as ApiError).message);
-        dismiss(inviteId);
-        return false;
+    async (inviteId: string | null, roomCode: string, accept: boolean, team?: number | null) => {
+      // live invitations from non-friends (inviteId === null) are not stored, so there is nothing to answer on the backend
+      if (inviteId !== null) {
+        try {
+          await api("invites.respond", { inviteId, accept });
+        } catch (e) {
+          toast.error((e as ApiError).message);
+          dismiss(inviteId, roomCode);
+          return false;
+        }
       }
-      dismiss(inviteId);
+      dismiss(inviteId, roomCode);
       if (accept) {
         navigate("online");
         connect();
@@ -66,7 +69,7 @@ export function useInviteActions() {
           const s = useOnlineStore.getState();
           if (s.mySessionId && s.socket?.connected) {
             clearInterval(timer);
-            joinRoom(roomCode);
+            joinRoom(roomCode, team ?? null);
           } else if (Date.now() - t0 > 12000) {
             clearInterval(timer);
             toast.error(t("common.error"));
@@ -91,9 +94,9 @@ export function GameInvites() {
       .catch(() => {});
   }, [live.length]);
 
-  const merged = new Map<string, StoredInvite>();
+  const merged = new Map<string, StoredInvite & { team?: number | null }>();
   for (const i of stored) merged.set(i.inviteId, i);
-  for (const i of live as IncomingInvite[]) merged.set(i.inviteId, { ...i, from: { ...i.from, picture: i.from.picture ?? "" } });
+  for (const i of live as IncomingInvite[]) merged.set(i.inviteId ?? `live-${i.roomCode}`, { ...i, inviteId: i.inviteId as string, from: { ...i.from, picture: i.from.picture ?? "" } });
   const list = [...merged.values()];
   if (list.length === 0) return null;
   return (
@@ -103,15 +106,15 @@ export function GameInvites() {
       </p>
       <ul className="space-y-2">
         {list.map((i) => (
-          <li key={i.inviteId} className="flex items-center gap-3 rounded-2xl bg-white px-3 py-2 shadow-sm">
+          <li key={i.inviteId ?? i.roomCode} className="flex items-center gap-3 rounded-2xl bg-white px-3 py-2 shadow-sm">
             <UserAvatar name={i.from?.displayName ?? "?"} picture={i.from?.picture} className="h-9 w-9" />
             <p className="min-w-0 flex-1 truncate text-sm text-gray-700">
               <span className="font-bold">{i.from?.displayName}</span> {t("online.invitedYou")}
             </p>
-            <Button size="sm" className="bg-emerald-600 hover:bg-emerald-700" onClick={() => void respond(i.inviteId, i.roomCode, true).then(() => setStored((s) => s.filter((x) => x.inviteId !== i.inviteId)))}>
+            <Button size="sm" className="bg-emerald-600 hover:bg-emerald-700" onClick={() => void respond(i.inviteId ?? null, i.roomCode, true, i.team).then(() => setStored((s) => s.filter((x) => x.inviteId !== i.inviteId)))}>
               {t("online.accept")}
             </Button>
-            <Button size="sm" variant="outline" onClick={() => void respond(i.inviteId, i.roomCode, false).then(() => setStored((s) => s.filter((x) => x.inviteId !== i.inviteId)))}>
+            <Button size="sm" variant="outline" onClick={() => void respond(i.inviteId ?? null, i.roomCode, false).then(() => setStored((s) => s.filter((x) => x.inviteId !== i.inviteId)))}>
               {t("online.decline")}
             </Button>
           </li>

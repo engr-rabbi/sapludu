@@ -115,7 +115,7 @@ test("rooms: create/join by code, full, color rules, host-only start, ready chec
     const st = await a.cl.waitFor("game:start");
     await b.cl.waitFor("game:start");
     assert.equal(st.state.players.length, 2);
-    assert.deepEqual(st.state.players.map((p: any) => p.position), [1, 1]);
+    assert.deepEqual(st.state.players.map((p: any) => p.position), [0, 0], "tokens start OUTSIDE the board");
     assert.equal(st.state.current, 0);
     // already in a room
     a.cl.emit("room:create", { maxPlayers: 2 });
@@ -127,7 +127,7 @@ test("rooms: create/join by code, full, color rules, host-only start, ready chec
   } finally { await teardown(c); }
 });
 
-test("server-authoritative dice: turn order, exact movement, clients cannot inject results", async () => {
+test("server-authoritative dice: turn order, rules applied exactly, clients cannot inject results", async () => {
   const c = await setup();
   try {
     const { ps } = await startMatch(c, ["alice", "bob"]);
@@ -136,27 +136,33 @@ test("server-authoritative dice: turn order, exact movement, clients cannot inje
     b!.cl.emit("dice:roll");
     assert.equal((await b!.cl.waitFor("error")).code, "NOT_YOUR_TURN");
 
-    // a client-supplied dice value / position is ignored
-    a!.cl.emit("dice:roll", { dice: 6, position: 99, playerIndex: 1 });
+    // a client-supplied dice value / position is ignored; the server rolls
+    const before = a!.cl.state;
+    a!.cl.emit("dice:roll", { dice: 6, position: 99, playerIndex: 1, rollId: "roll-aaaa-0001" });
     const [ra, rb] = await Promise.all([a!.cl.waitFor("dice:result"), b!.cl.waitFor("dice:result")]);
     assert.deepEqual(ra, rb, "both players see the same dice");
     assert.equal(ra.playerIndex, 0);
-    const [ma, mb] = await Promise.all([a!.cl.waitFor("player:moved"), b!.cl.waitFor("player:moved")]);
-    assert.deepEqual(ma, mb);
-    assert.equal(ma.from, 1);
-    // movement follows the engine for exactly the rolled number
-    const expected = applyRoll(a!.cl.state, 0, ra.dice).events.find((e: any) => e.type === "move") as any;
-    assert.equal(ma.to, expected.to);
-    assert.deepEqual(ma.path, expected.path);
-    assert.equal(ma.dice, ra.dice);
+    assert.equal(ra.rollId, "roll-aaaa-0001");
+    // what must happen according to the shared rules engine, for THAT dice value
+    const expected = applyRoll(before, 0, ra.dice);
+    const rec = expected.next.moves.at(-1)!;
+    assert.equal(ra.kind, rec.kind);
+    assert.equal(ra.position, rec.toPos);
+    if (ra.dice === 1) {
+      const m = await a!.cl.waitFor("player:moved");
+      assert.deepEqual([m.from, m.to, m.kind], [0, 1, "enter"]);
+    } else {
+      const blocked = await a!.cl.waitFor("roll:blocked");
+      assert.equal(blocked.needed, 1);
+      assert.equal(a!.cl.count("player:moved"), 0, "no token movement without the entry roll");
+    }
     const tc = await a!.cl.waitFor("turn:changed");
-    assert.equal(tc.playerIndex, ra.dice === 6 ? 0 : 1);
+    assert.equal(tc.playerIndex, expected.next.current);
 
-    // state resync matches what the clients computed
     a!.cl.emit("game:resync");
     const sync = await a!.cl.waitFor("game:state_sync");
-    assert.equal(sync.state.players[0].position, expected.to);
-    assert.equal(sync.state.version, ma.version);
+    assert.equal(sync.state.players[0].position, rec.toPos);
+    assert.equal(sync.state.moveCount ?? sync.state.turnCount, 1);
   } finally { await teardown(c); }
 });
 
@@ -215,7 +221,7 @@ test("disconnect + reconnect restores the exact game state; a second login takes
     const { ps } = await startMatch(c, ["alice", "bob"]);
     const [a, b] = ps;
     a!.cl.emit("dice:roll");
-    await b!.cl.waitFor("player:moved");
+    await b!.cl.waitFor("dice:result");
     const stateBefore = (a!.cl as any).state;
     b!.cl.close();
     const dc = await a!.cl.waitFor("player:disconnected");
@@ -327,30 +333,41 @@ test("queue persistence: pending results survive a server restart", async () => 
   } finally { await teardown(c); }
 });
 
-test("invitations: only friends can be invited; the invitee is notified live", async () => {
+test("invitations: friends get a persisted invite, other online players a live one; no text can be attached", async () => {
   const c = await setup();
   try {
     const a = await player(c, "alice"), b = await player(c, "bob"), d = await player(c, "dave");
     a.cl.emit("room:create", { maxPlayers: 3 });
     const room = await a.cl.waitFor("room:state");
+    // non-friend who is online → live (non-persisted) invitation
     a.cl.emit("invite:send", { playerId: b.id });
-    assert.equal((await a.cl.waitFor("error", (e) => e.code === "NOT_FRIENDS")).code, "NOT_FRIENDS");
+    const live = await b.cl.waitFor("invite:received");
+    assert.equal(live.inviteId, null);
+    assert.equal(live.roomCode, room.room.code);
+    assert.equal(c.be.env.ok("invites.list", {}, { sessionToken: b.token }).invites.length, 0, "not persisted");
+    // arbitrary text in the payload is never forwarded
+    a.cl.emit("invite:send", { playerId: d.id, message: "hello!!", text: "hi", chat: "x" });
+    const lv = await d.cl.waitFor("invite:received");
+    assert.deepEqual(Object.keys(lv).sort(), ["from", "inviteId", "roomCode", "team"]);
 
+    // friends → persisted invitation
     c.be.env.ok("friends.request", { playerId: b.id }, { sessionToken: a.token });
     const fr = c.be.env.ok("friends.list", {}, { sessionToken: b.token }).incoming[0].friendshipId;
     c.be.env.ok("friends.respond", { friendshipId: fr, accept: true }, { sessionToken: b.token });
     a.cl.emit("invite:send", { playerId: b.id });
-    const inv = await b.cl.waitFor("invite:received");
-    assert.equal(inv.roomCode, room.room.code);
+    const inv = await b.cl.waitFor("invite:received", (x) => x.inviteId !== null);
     assert.equal(inv.from.displayName, "Alice Tester");
-    assert.equal((await a.cl.waitFor("invite:sent")).delivered, true);
-    // non-hosts cannot invite
+    assert.equal((await a.cl.waitFor("invite:sent", (x) => x.playerId === b.id)).delivered, true);
+    assert.equal(c.be.env.ok("invites.list", {}, { sessionToken: b.token }).invites.length, 1);
+    // in an individual room only the host invites
     b.cl.emit("room:join", { code: inv.roomCode });
     await a.cl.waitFor("room:state", (s) => s.room.players.length === 2);
     b.cl.emit("invite:send", { playerId: d.id });
     assert.equal((await b.cl.waitFor("error", (e) => e.code === "NOT_HOST")).code, "NOT_HOST");
-    // the persisted invitation is visible through Apps Script too
-    assert.equal(c.be.env.ok("invites.list", {}, { sessionToken: b.token }).invites.length, 1);
+    // an offline non-friend cannot be invited
+    const e1 = login(c.be, "erin");
+    a.cl.emit("invite:send", { playerId: e1.id });
+    assert.equal((await a.cl.waitFor("error", (e) => e.code === "PLAYER_OFFLINE")).code, "PLAYER_OFFLINE");
   } finally { await teardown(c); }
 });
 

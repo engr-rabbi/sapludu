@@ -54,3 +54,9 @@ Error codes you may see: `AUTH_REQUIRED`, `AUTH_EXPIRED`, `AUTH_INVALID_TOKEN`, 
 ```bash
 npm run test:apps-script      # from the repository root
 ```
+
+## Upgrading an existing database (v1.1: teams)
+`GamePlayers` gained a `team` column and `Games` gained `gameMode`, `teamCount`, `teamWin`, `winnerTeam`. After pasting the new `.gs` files, run **`setup()`** once:
+it appends the missing header cells to existing sheets (additive migration, existing rows are untouched) and reports `migrated (+team)` etc.
+Replay validation (`replayMoves_`) now implements the traditional rules (entry on 1, third six cancelled, extra turn after a valid move) and team matches;
+`server.recordGame` accepts 2–6 players plus `mode`, `teamCount`, `teamWin`, `winnerTeam` and per-player `team`.

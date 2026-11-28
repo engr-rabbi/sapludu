@@ -4,7 +4,7 @@ import { io as ioc, type Socket } from "socket.io-client";
 // The REAL Apps Script sources, executed against in-memory Google fakes
 // @ts-expect-error plain JS test harness
 import { createEnv, googleToken } from "../../apps-script/tests/harness.mjs";
-import { createGameServer, type GameServer } from "../src/game-server.ts";
+import { createGameServer, type GameServer, type ServerDeps } from "../src/game-server.ts";
 import { HttpGasClient } from "../src/gas.ts";
 import type { ServerConfig } from "../src/config.ts";
 
@@ -65,9 +65,9 @@ export function testConfig(over: Partial<ServerConfig> = {}): ServerConfig {
   };
 }
 
-export async function startServer(be: Backend, over: Partial<ServerConfig> = {}): Promise<{ gs: GameServer; port: number }> {
+export async function startServer(be: Backend, over: Partial<ServerConfig> = {}, deps: ServerDeps = {}): Promise<{ gs: GameServer; port: number }> {
   const cfg = testConfig({ appsScriptUrl: be.url, ...over });
-  const gs = createGameServer(cfg, new HttpGasClient(be.url, SECRET, "test"), () => {});
+  const gs = createGameServer(cfg, new HttpGasClient(be.url, SECRET, "test"), () => {}, deps);
   const port = await gs.listen();
   return { gs, port };
 }

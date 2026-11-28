@@ -20,9 +20,14 @@ export interface RecordGamePayload {
   roomCode: string;
   forfeited: boolean;
   winnerSeat: number;
+  /** "team" matches: layout and winner (winnerTeam = -1 for individual games) */
+  mode?: "individual" | "team";
+  teamCount?: number;
+  teamWin?: string;
+  winnerTeam?: number;
   startedAt: string;
   endedAt: string;
-  players: { seat: number; playerId: string; name: string; color: string; finalPosition: number; placement: number }[];
+  players: { seat: number; playerId: string; name: string; color: string; team?: number; finalPosition: number; placement: number }[];
   moves: { seat: number; dice: number; fromPos: number; toPos: number; kind: string }[];
 }
 

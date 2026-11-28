@@ -8,6 +8,8 @@
 | Sessions | 244-bit random token; only its SHA-256 is stored; 7-day sliding expiry; ≤ 8 live sessions per user; logout / logout-everywhere / suspension revoke immediately; the user row is re-read on every call. |
 | Admin | `role` is read from the `Users` sheet (or `ADMIN_EMAILS`) **on the server for each `admin.*` call**. Admins can't suspend or demote themselves or an `ADMIN_EMAILS` admin; every action is audited. |
 | Game authority | Dice (`crypto.randomInt`), turn order, movement and win detection exist only on the game server. No socket event accepts a result. Turns are validated, duplicate rolls are impossible (synchronous handler) and flood-limited. |
+| Roll idempotency | Every `dice:roll` carries a unique id (format-validated); repeats are ignored, simultaneous requests are serialised by the single-threaded server, and out-of-turn requests are rejected. |
+| No player-to-player messaging | No chat/message/voice events exist on the server or in the UI; invitations carry only a room code + team index. A test asserts this for the registered socket events and for the whole source tree. |
 | Result integrity | `server.recordGame` requires `SERVER_SECRET` (constant-time compare), then **replays every move** against the rules; wrong turn order, start squares, jumps, winners or final positions are rejected. Recording is idempotent per `gameId`. |
 | Practice results | Browser-reported, replay-validated, rate-limited, and *only* affect separate practice counters — never rating/rank/leaderboard. |
 | Input | Types, ranges, lengths and enums validated on the backend and the game server; display names restricted to letters/digits/space/`_.-'`; HTML characters rejected; payload size capped (600 KB). |
