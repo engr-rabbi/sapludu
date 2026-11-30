@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.0 — Guest preview
+- Guests get 3 free minutes (configurable, `NEXT_PUBLIC_GUEST_TRIAL_SECONDS`); then a non-dismissible Google sign-in popup. Time persists across reloads, pauses when the tab is hidden or the device is offline,
+  never applies to signed-in players, and is skipped when sign-in is not configured. New: `web/src/lib/guest-trial.ts`, `web/src/components/auth/guest-trial.tsx`.
+
 ## 1.1.0 — Traditional rules and 6-player team matches
 - **Engine:** tokens start outside the board and need a 1 to enter; a six gives another roll only after a valid move; the third consecutive six is cancelled;
   `RuleSet` (TRADITIONAL default, CLASSIC kept); teams (`validateTeamSetup`, `interleaveByTeam`, team standings, forfeit resolution); 6 token colours.

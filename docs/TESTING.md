@@ -27,6 +27,12 @@
   host assignment (a full team refuses a third player), auto-balance, ready/start, team scoreboard / active team / token yard on every screen, a
   complete team match to a team win, identical results on all four screens, persisted team rows and team Elo.
 
+### Guest preview (`scripts/e2e/browser_guest_trial.py`)
+Build with `NEXT_PUBLIC_GUEST_TRIAL_SECONDS=8`, then 23 checks: free play at first, countdown strip, popup after the preview, popup offers Google sign-in,
+Escape / outside click do not close it, no close button, the game behind it is unusable, reload does not reset the clock, signing in closes it and the player is never
+interrupted again, signing out brings it back, no popup on the sign-in page, hidden tab and offline pause the clock, phone layout fits. (Tip for test authors: with Python Playwright use
+`page.wait_for_timeout`, not `time.sleep`, or route handlers such as the fake Google script are not served while sleeping.)
+
 ### Token-motion probes (`scripts/e2e/token_motion_probe.py`, `token_start_probe.py`)
 Sample every pawn's on-screen position on **every animation frame** during real moves and at game start, then look for the
 "drop from above" signature (pawn appears in the board's top-left corner and travels away from it), height changes during glides and

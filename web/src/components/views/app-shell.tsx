@@ -19,6 +19,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { UserAvatar } from "@/components/ui/user-avatar";
 import { InstallBar, NetworkBanners } from "@/components/pwa/pwa-ui";
+import { GuestTrialBanner, GuestTrialModal, useGuestTrialClock } from "@/components/auth/guest-trial";
 import { usePwaStore } from "@/lib/pwa";
 import { useOnlineStore } from "@/stores/online-store";
 import { useInviteActions } from "@/components/views/friends";
@@ -358,6 +359,9 @@ export function AppShell() {
     usePwaStore.getState().init();
   }, [fetchMe]);
 
+  // free guest preview (3 minutes by default), then the sign-in popup
+  const trialApplies = useGuestTrialClock();
+
   // PWA shortcuts / deep links: ?view=online | setup-ai | setup-local | play | leaderboard | rules
   useEffect(() => {
     const v = new URLSearchParams(location.search).get("view");
@@ -419,6 +423,7 @@ export function AppShell() {
     <div className="flex min-h-screen flex-col bg-gradient-to-b from-emerald-50/60 via-white to-amber-50/40">
       <InstallBar />
       <NetworkBanners />
+      <GuestTrialBanner applies={trialApplies} />
       <HeaderNav />
       <main className="flex-1 pb-16 md:pb-0">
         <AnimatePresence mode="wait">
@@ -452,6 +457,7 @@ export function AppShell() {
       <MobileNav />
       <InfoDialogs />
       <InviteWatcher />
+      <GuestTrialModal applies={trialApplies} />
     </div>
   );
 }

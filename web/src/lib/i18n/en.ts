@@ -527,6 +527,10 @@ export const en = {
   "online.invitesFriendsLabel": "Friends",
   "online.invitesOnlineLabel": "Online now",
   "online.teamLabel": "Team",
+  "guest.endedTitle": "Your free guest preview has ended",
+  "guest.endedBody": "Sign in with Google to keep playing. It's free, and your Sapludu account is created automatically the first time.",
+  "guest.countdown": "Guest preview ends in",
+  "guest.signInNow": "Sign in",
 } as const;
 
 export type TranslationKey = keyof typeof en;

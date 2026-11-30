@@ -529,4 +529,8 @@ export const bn: Record<TranslationKey, string> = {
   "online.invitesFriendsLabel": "বন্ধু",
   "online.invitesOnlineLabel": "এখন অনলাইনে",
   "online.teamLabel": "দল",
+  "guest.endedTitle": "আপনার ফ্রি গেস্ট প্রিভিউ শেষ হয়েছে",
+  "guest.endedBody": "খেলা চালিয়ে যেতে Google দিয়ে সাইন ইন করুন। এটি বিনামূল্যে, আর প্রথমবার সাইন ইনের সময় আপনার সাপলুডু অ্যাকাউন্ট নিজে থেকেই তৈরি হবে।",
+  "guest.countdown": "গেস্ট প্রিভিউ শেষ হতে বাকি",
+  "guest.signInNow": "সাইন ইন",
 };

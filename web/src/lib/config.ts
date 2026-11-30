@@ -8,6 +8,14 @@ export const config = {
   appsScriptUrl: process.env.NEXT_PUBLIC_APPS_SCRIPT_URL ?? "",
   gameServerUrl: process.env.NEXT_PUBLIC_GAME_SERVER_URL ?? "",
   basePath: process.env.NEXT_PUBLIC_BASE_PATH ?? "",
+  /**
+   * Seconds of free guest play before the sign-in popup appears (default 180 = 3 minutes).
+   * 0 disables the limit. Build-time value (NEXT_PUBLIC_GUEST_TRIAL_SECONDS).
+   */
+  guestTrialSeconds: (() => {
+    const n = Number.parseInt(process.env.NEXT_PUBLIC_GUEST_TRIAL_SECONDS ?? "", 10);
+    return Number.isFinite(n) && n >= 0 ? n : 180;
+  })(),
 } as const;
 
 export const isBackendConfigured = Boolean(config.googleClientId && config.appsScriptUrl);

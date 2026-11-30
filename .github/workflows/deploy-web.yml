@@ -25,6 +25,8 @@ jobs:
           NEXT_PUBLIC_GOOGLE_CLIENT_ID: ${{ vars.NEXT_PUBLIC_GOOGLE_CLIENT_ID }}
           NEXT_PUBLIC_APPS_SCRIPT_URL: ${{ vars.NEXT_PUBLIC_APPS_SCRIPT_URL }}
           NEXT_PUBLIC_GAME_SERVER_URL: ${{ vars.NEXT_PUBLIC_GAME_SERVER_URL }}
+          # optional: seconds of free guest play before the sign-in popup (default 180, 0 = unlimited)
+          NEXT_PUBLIC_GUEST_TRIAL_SECONDS: ${{ vars.NEXT_PUBLIC_GUEST_TRIAL_SECONDS }}
           # "/repo-name" for project pages, "" for user pages / custom domains (derived automatically)
           NEXT_PUBLIC_BASE_PATH: ${{ steps.pages.outputs.base_path }}
       - run: touch web/out/.nojekyll

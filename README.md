@@ -71,7 +71,7 @@ sapludu/
 - **Server-authoritative game**: dice come from `crypto.randomInt` on the server; clients can't send results; every roll request carries a unique id so repeats are ignored
 - **Profiles, history, achievements, Elo leaderboard** (all-time, daily, weekly, monthly, friends)
 - **Realistic animated snakes**, ladders, 10 board themes, step-by-step token movement, 3-D dice, EN/বাংলা
-- **Local pass-and-play and vs-computer** modes (work offline, no account needed)
+- **Local pass-and-play and vs-computer** modes — free as a guest for the first **3 minutes** of use; then a sign-in popup (Google) appears and the visitor must sign in to keep playing (see "Guest preview" below)
 - **PWA**: manifest, service worker, icons, installable, offline fallback, "Download for Your Mobile" bar
 - **Admin console** (backend-enforced): users, suspend/restore, roles, games, live sessions, reported issues, audit log
 
@@ -208,6 +208,16 @@ Do these once after deploying; the automated suites cannot sign in to a real Goo
 8. **Teams** — host: *Online → Teams → 2 teams of 2 → Public*; three other devices join from the *Public rooms* list; try *Join this team*, host assignment and *Auto-balance*, then start.
 9. **Invites** — add each other in *Friends* (share the Player ID), host a room, tap *Invite*; the friend gets a toast with *Join*.
 10. **PWA** — see below.
+
+## 6b. Guest preview (3 free minutes)
+A visitor who is not signed in can use the site for **3 minutes** (counted only while the tab is visible and the device is online). A thin countdown appears
+for the last 30 seconds; then a popup — *“Your free guest preview has ended”* with the **Continue with Google** button — covers the page. It cannot be closed
+(no ✕, Escape and outside clicks are ignored); it disappears when the visitor signs in, and they stay exactly where they were. The used time is remembered, so
+reloading the page does not restart it, and signing out brings the popup straight back. On the sign-in page itself no second popup is shown.
+* Change the length with `NEXT_PUBLIC_GUEST_TRIAL_SECONDS` (build-time; GitHub variable of the same name). Default `180`; `0` = no limit.
+* It is **not enforced** if sign-in is not configured (nobody could sign in) and the clock is paused while offline.
+* Honest limit: this is a browser-side gate. A visitor who clears site data or opens a private window gets a fresh 3 minutes. Everything valuable
+  (online matches, friends, leaderboard, profile) is protected by the backend regardless.
 
 ## 7. Install as an app (PWA)
 
